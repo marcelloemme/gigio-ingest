@@ -760,7 +760,17 @@ class Motore:
                 return MB + 2 * sum(v[0] for v in sc[0].values()), {}
             if e.is_file() and RE_ARCHIVIO.search(e.name):
                 chiave = self._chiave_indice(disco, e)
-                if not self.rileggi and os.path.exists(os.path.join(self.dati, "indici", chiave + ".json")):
+                pc = os.path.join(self.dati, "indici", chiave + ".json")
+                if not self.rileggi and os.path.exists(pc):
+                    # elenco già in cache; se la sessione c'è sul server, nel caso peggiore si leggono i suoi file
+                    try:
+                        with open(pc, encoding="utf-8") as f:
+                            c = json.load(f)
+                        dest = f"{anno}/{c['cima']}" if anno and c.get("cima") else (c.get("cima") or "")
+                        if dest and os.path.isdir(os.path.join(self.dst_dir, dest)):
+                            return MB + sum(v[0] for v in c["file"].values()), {}
+                    except (OSError, ValueError, KeyError):
+                        pass
                     return MB, {}
                 if os.path.exists(os.path.join(self.dati, "indici", chiave + ".leggi")):
                     return e.stat().st_size, {}  # la copia non è riuscita (rovinato, più cartelle): va letto per intero
