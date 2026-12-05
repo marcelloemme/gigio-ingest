@@ -725,6 +725,17 @@ class Motore:
         else:
             el["stato"] = "identica"
         el["byte_da_scrivere"] = sum(src[r][0] for r in el["nuovi"] + el["cambiati"])
+        # versione dell'SSD forse alleggerita: file più piccoli che sul server, o file che sull'SSD non ci sono
+        el["piu_piccoli"] = [r for r in el["cambiati"] if src[r][0] < dst[r][0]]
+        if el["stato"] in ("aggiornata", "da_completare") and (el["piu_piccoli"] or el["solo_server"]):
+            el["da_controllare"] = True
+            parti = []
+            if el["piu_piccoli"]:
+                parti.append(f"{len(el['piu_piccoli'])} file sono più piccoli che sul server")
+            if el["solo_server"]:
+                parti.append(f"{len(el['solo_server'])} file ci sono solo sul server")
+            el["avvisi"].append("la versione dell'SSD potrebbe essere alleggerita o diversa: " + " e ".join(parti)
+                                + ". Non la spunto da sola: guarda l'elenco dei file prima di decidere")
         self._interno[rel] = interno
         s.log(self._frase_voce(el), "ok" if el["stato"] in ("identica",) else "info")
         return el
@@ -874,7 +885,8 @@ class Motore:
                 el.setdefault(k, 0)
             el.setdefault("dest", "")
             conteggi[el["stato"]] = conteggi.get(el["stato"], 0) + 1
-            el["selezionata"] = el["stato"] in ("nuova", "aggiornata", "da_completare")
+            el.setdefault("piu_piccoli", [])
+            el["selezionata"] = el["stato"] in ("nuova", "aggiornata", "da_completare") and not el.get("da_controllare")
             el["selezionabile"] = el["stato"] in ("nuova", "aggiornata", "da_completare", "conflitto")
         st = os.statvfs(self.dst_dir)
         return {

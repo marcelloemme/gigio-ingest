@@ -249,7 +249,7 @@ function chiedi(titolo, html, si) {
 const STATI = {
   nuova:      { t: "Nuove", b: "b-info", e: "Sessioni che sul server non ci sono: verranno copiate per intero (gli archivi vengono scompattati).", sel: true },
   da_completare: { t: "Copie da completare", b: "b-avviso", e: "Copie interrotte in precedenza (SSD scollegato, corrente mancata o Interrompi). I file già copiati e verificati sono a posto e non si ricopiano: copio solo quello che manca e alla fine la sessione risulta completa.", sel: true },
-  aggiornata: { t: "Aggiornate sull'SSD", b: "b-avviso", e: "Esistono sul server, ma sull'SSD ci sono file nuovi o cambiati: la versione dell'SSD sostituisce quella del server, file per file. I file che ci sono solo sul server restano dove sono, a meno che tu non scelga di eliminarli.", sel: true },
+  aggiornata: { t: "Aggiornate sull'SSD", b: "b-avviso", e: "Esistono sul server, ma sull'SSD ci sono file nuovi o cambiati: la versione dell'SSD sostituisce quella del server, file per file. I file che ci sono solo sul server restano dove sono, a meno che tu non scelga di eliminarli. Quelle segnate «da controllare» (file più piccoli sull'SSD, o file che ci sono solo sul server) non sono spuntate: apri l'elenco e decidi tu.", sel: true },
   conflitto:  { t: "Conflitti", b: "b-errore", e: "Sul server ci sono file più recenti di quelli dell'SSD: forse li hai modificati direttamente sul server. Non le tocco, a meno che tu non le spunti a mano: in quel caso la versione dell'SSD sovrascrive anche i file più recenti.", sel: false },
   zip_server: { t: "Ancora .zip sul server", b: "b-avviso", e: "Sul server la sessione è compressa in uno .zip: prima va espanso lo zip (funzione che arriverà), poi si confronta. Per ora non le tocco.", sel: false },
   errore:     { t: "Da guardare", b: "b-errore", e: "Voci che non so gestire o che hanno dato errore durante l'analisi. Non le tocco.", sel: false },
@@ -426,6 +426,7 @@ function cosaCambia(e) {
   if (e.stato === "nuova") return `${num(e.n_file)} file`;
   if (e.n_nuovi) p.push(`${num(e.n_nuovi)} nuovi`);
   if (e.n_cambiati) p.push(`${num(e.n_cambiati)} cambiati`);
+  if (e.n_piu_piccoli) p.push(`<span style="color:var(--errore)">${num(e.n_piu_piccoli)} più piccoli sull'SSD</span>`);
   if (e.n_recenti_server) p.push(`<span style="color:var(--errore)">${num(e.n_recenti_server)} più recenti sul server</span>`);
   if (e.n_solo_server) p.push(`${num(e.n_solo_server)} solo sul server`);
   if (e.uguali_contenuto) p.push(`${num(e.uguali_contenuto)} uguali ma con data diversa`);
@@ -456,7 +457,7 @@ function disegnaRiepilogo() {
       const forma = e.forma === "archivio" ? `archivio ${byte(e.dim_sorgente)} → ${byte(e.byte_espansi)}` : e.forma === "cartella" ? `cartella ${byte(e.byte_espansi)}` : esc(e.forma);
       html += `<tr class="riga" data-rel="${esc(e.rel)}" data-id="${id}">
         <td>${e.selezionabile ? `<input type="checkbox" class="sel" data-rel="${esc(e.rel)}" ${S.scelte[e.rel] ? "checked" : ""}>` : ""}</td>
-        <td class="nome">${esc(e.rel)}${e.dest && e.dest !== e.rel ? `<div class="piccolo">→ ${esc(e.dest)}</div>` : ""}
+        <td class="nome">${e.da_controllare ? '<span class="badge b-errore">da controllare</span> ' : ""}${esc(e.rel)}${e.dest && e.dest !== e.rel ? `<div class="piccolo">→ ${esc(e.dest)}</div>` : ""}
           ${e.avvisi.map((x) => `<div class="piccolo" style="color:var(--avviso)">⚠︎ ${esc(x)}</div>`).join("")}</td>
         <td class="piccolo">${forma}</td>
         <td>${cosaCambia(e)}</td>
@@ -485,6 +486,7 @@ async function apriDettaglio(tr) {
   let h = `<div class="piccolo" style="margin-bottom:8px">Sull'SSD: <code>${esc(S.analisi.sorgente)}/${esc(e.rel)}</code> → sul server: <code>${esc(S.analisi.destinazione)}/${esc(e.dest)}</code></div>`;
   h += blocco(e.stato === "nuova" ? "File da copiare" : "File nuovi (da copiare)", l.nuovi);
   h += blocco("File cambiati (la versione dell'SSD sostituisce quella del server)", l.cambiati);
+  h += blocco("Di questi, più piccoli sull'SSD che sul server (versione alleggerita?)", l.piu_piccoli);
   h += blocco("File più recenti sul server (conflitto)", l.recenti_server);
   if (l.solo_server.length) {
     h += blocco("File che ci sono solo sul server (restano, salvo tua scelta)", l.solo_server);
