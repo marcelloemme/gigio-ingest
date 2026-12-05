@@ -1,0 +1,73 @@
+# gigio-ingest
+
+Copia verificata degli SSD di lavoro verso un server Unraid, con una pagina web che spiega passo passo cosa sta facendo.
+
+Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture One): sugli SSD le sessioni possono essere cartelle oppure archivi compressi `.tzst` (tar + zstd); sul server stanno sempre espanse.
+
+## Cosa fa
+1. **Scegli da dove a dove:** una cartella dell'SSD (es. `M1/1_wip`) e una cartella del server (es. `documenti/1_wip`).
+2. **Analisi, in sola lettura:** confronta file per file (nome, dimensione, data; contenuto se serve). Divide le sessioni in:
+   - **nuove** e **aggiornate sull'SSD**: da copiare;
+   - **da completare**: copie interrotte in precedenza;
+   - **identiche**: si possono cancellare dall'SSD;
+   - **conflitti**: sul server c'è qualcosa di più recente;
+   - **ancora .zip sul server**, oppure **da guardare** (formato non gestito, archivio rovinato).
+3. **Riepilogo:** cosa farebbe, quanto spazio serve, quanto tempo ci vorrà. Si può aprire ogni sessione e togliere o aggiungere la spunta.
+4. **Copia:** barra di avanzamento, velocità, tempo rimanente e log in diretta.
+5. **Fine:** esito per sessione, elenco di cosa si può cancellare dall'SSD, manifest degli hash da scaricare.
+
+## Come protegge i dati
+- **L'SSD si legge soltanto:** è montato in sola lettura nel container e il programma non lo apre mai in scrittura.
+- **Gli archivi `.tzst` si scompattano al volo** dall'SSD, senza copia intermedia. Il checksum zstd di tutto l'archivio viene sempre controllato.
+- **Ogni file:**
+  1. si scrive con un nome temporaneo nascosto, calcolando l'hash BLAKE2b;
+  2. si sincronizza sul disco, si rilegge e si confronta;
+  3. solo se è identico prende il suo nome definitivo.
+- **Un file da sostituire** si mette prima da parte e si cancella solo dopo. Sulle share di Unraid rinominare sopra un file che sta su un altro disco lascerebbe un doppione.
+- **Blackout, SSD scollegato, Interrompi:**
+  - un giornale delle operazioni, sincronizzato a ogni passo, permette al riavvio di finire o annullare quello che era a metà;
+  - alla nuova analisi la sessione risulta "da completare" e si copia solo quello che manca;
+  - per gli archivi, i file già scritti e verificati non si riscrivono.
+- **Nomi:** convertiti in Unicode NFC (macOS scrive gli accenti in NFD). `._*`, `.DS_Store`, `__MACOSX` e simili non si copiano.
+- **Permessi:** file `666` e cartelle `777`, proprietario `nobody:users`, come il resto delle share di Unraid.
+- **File presenti solo sul server:** non si toccano. C'è un'opzione esplicita, sessione per sessione, per eliminarli.
+- **Nessun accesso a `/mnt/diskX` o `/mnt/cache`:** il container vede solo le user share, quindi non può mescolare share e dischi nella stessa copia (un problema noto di Unraid).
+- **Manifest** in formato `b2sum` per ogni copia, da verificare in seguito con `b2sum -c`.
+
+## Installazione su Unraid
+Serve il plugin **Unassigned Devices** per montare gli SSD; meglio montarli in sola lettura.
+
+1. Scarica il modello del container sul server:
+   ```bash
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-gigio-ingest.xml https://raw.githubusercontent.com/marcelloemme/gigio-ingest/main/unraid/my-gigio-ingest.xml
+   ```
+2. Docker → **Add Container** → Template **gigio-ingest** → **Apply**.
+3. Apri la pagina dalla scheda Docker (gigio-ingest → WebUI), porta 8765.
+
+Gli aggiornamenti arrivano dal normale pulsante di aggiornamento della scheda Docker: ogni modifica su `main` passa le prove e pubblica una nuova immagine su `ghcr.io/marcelloemme/gigio-ingest`.
+
+| Nel container | Sul server | Accesso |
+|---|---|---|
+| `/ssd` | `/mnt/disks` | sola lettura, `slave` (vede i dischi montati dopo l'avvio) |
+| `/server` | `/mnt/user` | lettura e scrittura |
+| `/data` | `/mnt/user/appdata/gigio-ingest/dati` | indici, giornale, manifest, log |
+
+## Prove
+- `test/crea_dati_finti.py`: un finto SSD e un finto server con tutti i casi. Tra gli altri:
+  - nuove, identiche, aggiornate, conflitto, sul server ancora `.zip`;
+  - archivio rovinato;
+  - accenti NFD;
+  - file di macOS.
+- `test/prova_interruzioni.sh`: blackout simulati (`kill -9`) a metà di una cartella e di un archivio, poi SSD scollegato durante la copia; ripresa e controllo finale con `diff -r` e `b2sum -c`. Gira su macOS con `gtar`, `zstd` e `gb2sum` di Homebrew.
+- `test/prova_ripristino.py`: blackout in ognuno dei momenti in cui un file viene sostituito. Gira anche nelle prove automatiche di GitHub.
+
+In locale, senza Docker:
+
+```bash
+SORGENTE=/percorso/dischi DESTINAZIONE=/percorso/share DATI=/tmp/dati python3.14 app/server.py
+```
+
+## Limiti
+- **Rilettura:** il programma chiede di togliere ogni file dalla cache prima di rileggerlo, ma su `/mnt/user` (FUSE) la cache del filesystem sottostante può restare. La verifica garantisce che quanto scritto coincide con l'SSD; gli errori del disco li trova una verifica periodica del manifest.
+- **Nessuna password:** la pagina è pensata per la rete di casa.
+- **Formati:** gestisce solo `.tzst` e `.tar.zst`; gli altri archivi (`.zip`, `.rar`, `.7z`) vengono segnalati ma non toccati.

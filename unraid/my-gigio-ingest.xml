@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>gigio-ingest</Name>
+  <Repository>ghcr.io/marcelloemme/gigio-ingest:latest</Repository>
+  <Registry>https://github.com/marcelloemme/gigio-ingest/pkgs/container/gigio-ingest</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/marcelloemme/gigio-ingest</Support>
+  <Project>https://github.com/marcelloemme/gigio-ingest</Project>
+  <Overview>Copia verificata degli SSD di lavoro: confronta una cartella dell'SSD con una cartella del server, copia quello che manca o è cambiato, scompatta i .tzst al volo, verifica ogni file con BLAKE2b e riprende da dove si era fermata dopo un blackout o un SSD scollegato.</Overview>
+  <Category>Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8765]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/marcelloemme/gigio-ingest/main/unraid/my-gigio-ingest.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Unassigned Devices, per montare gli SSD</Requires>
+  <Config Name="Pagina web" Target="8765" Default="8765" Mode="tcp" Description="Porta della pagina" Type="Port" Display="always" Required="true" Mask="false">8765</Config>
+  <Config Name="SSD (Unassigned Devices)" Target="/ssd" Default="/mnt/disks/" Mode="ro,slave" Description="Dischi montati da Unassigned Devices, in sola lettura. 'slave' serve a vedere anche i dischi montati dopo l'avvio del container" Type="Path" Display="always" Required="true" Mask="false">/mnt/disks/</Config>
+  <Config Name="Share del server" Target="/server" Default="/mnt/user/" Mode="rw" Description="Le share (user share). Mai /mnt/diskX o /mnt/cache: niente rischio di mescolare share e dischi" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/</Config>
+  <Config Name="Dati" Target="/data" Default="/mnt/user/appdata/gigio-ingest/dati/" Mode="rw" Description="Indici degli archivi, giornale, manifest, log e rapporti" Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/gigio-ingest/dati/</Config>
+  <Config Name="TZ" Target="TZ" Default="Europe/Rome" Mode="" Description="Fuso orario (orari nel log)" Type="Variable" Display="advanced" Required="false" Mask="false">Europe/Rome</Config>
+</Container>

@@ -1,0 +1,1204 @@
+"""Motore dell'ingest verificato: una cartella di un SSD (es. M1/1_wip) -> una cartella del server (es. documenti/1_wip).
+
+Regole:
+- l'SSD si legge soltanto: nessun file della sorgente viene aperto in scrittura;
+- sul server tutto espanso: gli archivi .tzst / .tar.zst si scompattano al volo dall'SSD;
+- nomi in Unicode NFC, roba di macOS esclusa;
+- ogni file si scrive con un nome temporaneo, si rilegge e si confronta l'hash (BLAKE2b),
+  e solo dopo prende il suo nome definitivo. Un errore lascia il server com'era;
+- i file che esistono solo sul server non si toccano, salvo richiesta esplicita.
+"""
+import hashlib
+import json
+import os
+import re
+import tarfile
+import threading
+import time
+import unicodedata
+from collections import deque
+
+try:
+    from compression import zstd as _zstd  # Python 3.14+
+except ImportError:  # pragma: no cover
+    _zstd = None
+
+CHUNK = 4 << 20
+TOLLERANZA_DATA = 2.0  # secondi: exFAT, tar e XFS hanno precisioni diverse
+ESCLUSI = {
+    ".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems",
+    ".DocumentRevisions-V100", "__MACOSX", ".apdisk", "Thumbs.db", "desktop.ini",
+    "$RECYCLE.BIN", "System Volume Information", ".gigio-ingest-incompleta",
+}
+RALLENTA = float(os.environ.get("RALLENTA", "0"))  # solo per le prove: pausa (s) ogni 4 MB
+SUFF_TMP = ".gigio-ingest-tmp"
+MARCATORE = ".gigio-ingest-incompleta"  # nella cartella di una sessione mentre la copia non è finita
+SUFF_OLD = ".gigio-ingest-old"
+RE_ARCHIVIO = re.compile(r"(?:\.tar\.zst|\.tar\.zstd|\.tzst)+$", re.I)
+RE_ALTRI_ARCHIVI = re.compile(r"\.(zip|rar|7z|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$", re.I)
+RE_ANNO = re.compile(r"\d{4}")
+RE_DATA = re.compile(r"^(\d{6})[_ ]")
+
+
+class Annullato(Exception):
+    pass
+
+
+class ErroreIngest(Exception):
+    pass
+
+
+def nfc(s):
+    return unicodedata.normalize("NFC", s)
+
+
+def da_escludere(nome):
+    return nome in ESCLUSI or nome.startswith("._")
+
+
+def is_residuo(nome):
+    return nome.endswith(SUFF_TMP) or nome.endswith(SUFF_OLD)
+
+
+def mb(n):
+    if n >= 1e12:
+        return f"{n / 1e12:.2f} TB"
+    if n >= 1e9:
+        return f"{n / 1e9:.1f} GB"
+    if n >= 1e6:
+        return f"{n / 1e6:.0f} MB"
+    return f"{n / 1e3:.0f} KB"
+
+
+def durata(s):
+    s = int(s)
+    if s >= 3600:
+        return f"{s // 3600} h {s % 3600 // 60:02d} min"
+    if s >= 60:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s} s"
+
+
+def dimentica_cache(fd):
+    """Toglie il file dalla cache della RAM, così la rilettura va al disco (dove si può)."""
+    if hasattr(os, "posix_fadvise"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def hash_file(percorso, cb=None, annulla=None):
+    h = hashlib.blake2b()
+    fd = os.open(percorso, os.O_RDONLY)
+    try:
+        dimentica_cache(fd)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            while True:
+                b = f.read(CHUNK)
+                if not b:
+                    break
+                h.update(b)
+                if cb:
+                    cb(len(b))
+                if annulla and annulla():
+                    raise Annullato()
+    finally:
+        os.close(fd)
+    return h.hexdigest()
+
+
+def raggiungibile(p):
+    """La cartella risponde? (un SSD scollegato dà errore anche se la cartella di montaggio c'è ancora)"""
+    try:
+        os.listdir(p)
+        return True
+    except OSError:
+        return False
+
+
+def nome_tmp(finale, suffisso):
+    """Nome nascosto, corto e sempre uguale per lo stesso file finale (serve per riprendere)."""
+    h = hashlib.sha1(finale.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    return os.path.join(os.path.dirname(finale), f".gi{h}{suffisso}")
+
+
+def sostituisci(tmp, finale, vecchio):
+    """tmp -> finale. Se il finale esiste, prima si sposta da parte (vecchio): sulle share di Unraid
+    rinominare sopra un file che sta su un altro disco lascerebbe un doppione."""
+    if vecchio and os.path.lexists(finale) and not os.path.lexists(vecchio):
+        os.rename(finale, vecchio)
+    os.rename(tmp, finale)
+    if vecchio and os.path.lexists(vecchio):
+        os.unlink(vecchio)
+
+
+class Giornale:
+    """Diario delle operazioni sul server, sincronizzato sul disco riga per riga:
+    dopo un blackout dice cosa era a metà."""
+
+    def __init__(self, percorso):
+        self.f = open(percorso, "a", encoding="utf-8")
+
+    def scrivi(self, **rec):
+        self.f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        self.f.flush()
+        os.fsync(self.f.fileno())
+
+    def chiudi(self):
+        self.f.close()
+
+
+def parti_sicure(nome):
+    """Percorso di un membro tar -> lista di componenti NFC, rifiutando '..' e percorsi assoluti."""
+    parti = [p for p in nome.replace("\\", "/").split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parti) or nome.startswith("/"):
+        raise ErroreIngest(f"percorso non sicuro nell'archivio: {nome!r}")
+    return [nfc(p) for p in parti]
+
+
+def scansiona(radice):
+    """Albero di una cartella: file {rel_nfc: (dim, mtime, percorso_reale)}, cartelle, residui."""
+    file, cartelle, residui, doppi = {}, set(), [], []
+    pila = [("", radice)]
+    while pila:
+        rel, p = pila.pop()
+        with os.scandir(p) as it:
+            for e in it:
+                if da_escludere(e.name):
+                    continue
+                r = f"{rel}/{nfc(e.name)}" if rel else nfc(e.name)
+                if is_residuo(e.name):
+                    residui.append(e.path)
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    cartelle.add(r)
+                    pila.append((r, e.path))
+                elif e.is_file(follow_symlinks=False):
+                    st = e.stat(follow_symlinks=False)
+                    if r in file:
+                        doppi.append(r)
+                    file[r] = (st.st_size, st.st_mtime, e.path)
+    return file, cartelle, residui, doppi
+
+
+class _Contatore:
+    def __init__(self, f, cb):
+        self.f, self.cb = f, cb
+
+    def read(self, n=-1):
+        b = self.f.read(n)
+        self.cb(len(b))
+        return b
+
+    def readinto(self, buf):
+        n = self.f.readinto(buf)
+        self.cb(n or 0)
+        return n
+
+    def readable(self):
+        return True
+
+    def close(self):
+        self.f.close()
+
+
+class FlussoArchivio:
+    """Archivio .tzst letto dall'SSD e decompresso al volo; conta i byte compressi letti.
+    Alla fine va svuotato fino in fondo: è lì che zstd controlla il checksum (XXH64)."""
+
+    def __init__(self, percorso, cb):
+        if _zstd is None:
+            raise ErroreIngest("questo Python non ha compression.zstd (serve Python 3.14)")
+        self.raw = open(percorso, "rb")
+        self.z = _zstd.ZstdFile(_Contatore(self.raw, cb), mode="rb")
+
+    def read(self, n=-1):
+        try:
+            return self.z.read(n)
+        except Exception as ex:
+            if _zstd and isinstance(ex, _zstd.ZstdError):
+                raise ErroreIngest(f"archivio rovinato, la decompressione non torna ({ex}). "
+                                   "Controlla l'altro SSD: lì la copia potrebbe essere sana") from ex
+            raise
+
+    def svuota(self):
+        while self.read(CHUNK):
+            pass
+
+    def close(self):
+        try:
+            self.z.close()
+        finally:
+            self.raw.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+class Stato:
+    """Stato condiviso con la pagina web: fase, avanzamento, log verboso."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.righe = deque(maxlen=20000)
+        self.n = 0
+        self.fase = "pronto"  # pronto, analisi, riepilogo, copia, fine
+        self.titolo = ""
+        self.corrente = ""
+        self.sotto = ""
+        self.fatti = 0
+        self.totale = 0
+        self.inizio = None
+        self.campioni = deque(maxlen=120)
+        self.annulla = False
+        self.file_log = None
+
+    def log(self, testo, livello="info"):
+        with self.lock:
+            self.n += 1
+            riga = (self.n, time.time(), livello, testo)
+            self.righe.append(riga)
+            if self.file_log:
+                t = time.strftime("%H:%M:%S", time.localtime(riga[1]))
+                self.file_log.write(f"{t} [{livello}] {testo}\n")
+                self.file_log.flush()
+
+    def avanza(self, n):
+        with self.lock:
+            self.fatti += n
+        if RALLENTA and n and self.fase == "copia":
+            time.sleep(RALLENTA)
+
+    def campiona(self):
+        with self.lock:
+            self.campioni.append((time.time(), self.fatti))
+
+    def velocita(self):
+        with self.lock:
+            c = list(self.campioni)
+        if len(c) < 2:
+            return 0.0
+        recenti = [x for x in c if x[0] >= c[-1][0] - 30] or c
+        t0, f0 = recenti[0]
+        t1, f1 = c[-1]
+        return (f1 - f0) / (t1 - t0) if t1 > t0 else 0.0
+
+    def istantanea(self, dal=0):
+        v = self.velocita()
+        with self.lock:
+            righe = [r for r in self.righe if r[0] > dal]
+            rimasti = max(self.totale - self.fatti, 0)
+            trascorso = time.time() - self.inizio if self.inizio else 0
+            if v <= 0 and trascorso > 5 and self.fatti:
+                v = self.fatti / trascorso
+            return {
+                "fase": self.fase, "titolo": self.titolo, "corrente": self.corrente,
+                "sotto": self.sotto, "fatti": self.fatti, "totale": self.totale,
+                "velocita": v, "trascorso": trascorso,
+                "eta": (rimasti / v) if v > 0 else None,
+                "log": [{"n": r[0], "t": r[1], "l": r[2], "s": r[3]} for r in righe[-2000:]],
+            }
+
+
+class Motore:
+    def __init__(self, sorgente, destinazione, dati):
+        self.sorgente = sorgente  # dove Unassigned Devices monta gli SSD (/mnt/disks)
+        self.server = destinazione  # le share del server (/mnt/user)
+        self.src_rel = self.dst_rel = None  # cartelle scelte, relative alle due radici
+        self.src_dir = self.dst_dir = None
+        self.dati = dati
+        for d in ("indici", "manifest", "rapporti", "giornale"):
+            os.makedirs(os.path.join(dati, d), exist_ok=True)
+        self.stato = Stato()
+        self.analisi = None  # risultato pubblico
+        self._interno = {}  # dati privati per elemento (percorsi reali, mappe)
+        self.risultato = None
+        self._thread = None
+        self.disco = None
+        self._parziale = {"file": 0, "byte": 0}
+        self.riprendibili = {}  # file finale -> file temporaneo già verificato (archivi), per la ripresa
+        self.ultimo_ripristino = None
+        try:
+            self.ripristina()
+        except Exception as ex:  # pragma: no cover
+            self.stato.log(f"Ripristino dopo l'interruzione non riuscito: {ex}", "errore")
+
+    # ---------- ripresa dopo blackout, SSD scollegato, riavvio ----------
+    def ripristina(self, silenzioso=False):
+        """Legge i giornali rimasti: finisce le sostituzioni a metà, toglie i file scritti a metà,
+        tiene i file già verificati degli archivi per riusarli alla ripresa."""
+        cartella = os.path.join(self.dati, "giornale")
+        nomi = sorted(x for x in os.listdir(cartella) if x.endswith(".jsonl"))
+        if not nomi:
+            return
+        tmp_stato, commit, fatti = {}, {}, set()
+        for nome in nomi:
+            with open(os.path.join(cartella, nome), encoding="utf-8") as f:
+                for riga in f:
+                    try:
+                        r = json.loads(riga)
+                    except ValueError:
+                        continue  # ultima riga troncata dal blackout
+                    t = r.get("t")
+                    if t == "inizio":
+                        tmp_stato.setdefault(r["tmp"], r)
+                    elif t == "ok":
+                        tmp_stato[r["tmp"]] = r
+                    elif t == "commit":
+                        commit[r["tmp"]] = r
+                    elif t == "fatto":
+                        fatti.add(r["tmp"])
+                    elif t == "scartato":
+                        tmp_stato.pop(r["tmp"], None)
+        completati = tolti = 0
+        for tmp, r in commit.items():
+            if tmp in fatti:
+                continue
+            fin, vecchio = r["fin"], r.get("old")
+            if os.path.lexists(tmp):
+                sostituisci(tmp, fin, vecchio)
+            elif vecchio and os.path.lexists(vecchio):
+                if os.path.lexists(fin):
+                    os.unlink(vecchio)  # il nuovo è già al suo posto
+                else:
+                    os.rename(vecchio, fin)  # il nuovo non c'è: torna il vecchio
+                    continue
+            if os.path.isfile(fin) and os.path.getsize(fin) == r["size"]:
+                with open(r["manifest"], "a", encoding="utf-8") as m:
+                    riga_manifest(m, r["hash"], r["voce"])
+                completati += 1
+        pendenti = []
+        for tmp, r in tmp_stato.items():
+            if tmp in commit:
+                continue
+            if (r["t"] == "ok" and r.get("archivio") and os.path.isfile(tmp)
+                    and os.path.getsize(tmp) == r["size"]):
+                pendenti.append(r)
+            elif os.path.lexists(tmp):
+                os.unlink(tmp)
+                tolti += 1
+        nuovo = os.path.join(cartella, "ripresa.tmp")
+        with open(nuovo, "w", encoding="utf-8") as f:
+            for r in pendenti:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        for nome in nomi:
+            os.unlink(os.path.join(cartella, nome))
+        if pendenti:
+            os.replace(nuovo, os.path.join(cartella, "00-ripresa.jsonl"))
+        else:
+            os.unlink(nuovo)
+        self.riprendibili = {r["fin"]: r for r in pendenti}
+        if not silenzioso and (completati or tolti or pendenti):
+            parti = []
+            if completati:
+                parti.append("ho completato 1 sostituzione rimasta a metà" if completati == 1 else f"ho completato {completati} sostituzioni rimaste a metà")
+            if tolti:
+                parti.append("ho tolto 1 file scritto a metà" if tolti == 1 else f"ho tolto {tolti} file scritti a metà")
+            if pendenti:
+                parti.append("1 file già scritto e verificato è pronto per la ripresa" if len(pendenti) == 1 else f"{len(pendenti)} file già scritti e verificati sono pronti per la ripresa")
+            self.ultimo_ripristino = "Ho trovato una copia interrotta: " + ", ".join(parti) + "."
+            self.stato.log(self.ultimo_ripristino, "avviso")
+
+    # ---------- dischi ----------
+    def dischi(self):
+        out = []
+        if not os.path.isdir(self.sorgente):
+            return out
+        for e in sorted(os.scandir(self.sorgente), key=lambda e: e.name.lower()):
+            if e.name.startswith(".") or not e.is_dir():
+                continue
+            wip = os.path.join(e.path, "1_wip")
+            d = {"nome": e.name, "ha_wip": os.path.isdir(wip)}
+            try:
+                st = os.statvfs(e.path)
+                d.update(totale=st.f_blocks * st.f_frsize, libero=st.f_bavail * st.f_frsize,
+                         sola_lettura=bool(st.f_flag & os.ST_RDONLY))
+            except OSError:
+                pass
+            if not d["ha_wip"] and d.get("totale", 0) < 2e9:
+                continue  # partizioni di servizio (EFI e simili): non sono SSD di lavoro
+            if d["ha_wip"]:
+                anni, altre = [], []
+                for x in sorted(os.scandir(wip), key=lambda x: x.name):
+                    if da_escludere(x.name) or x.name.startswith("."):
+                        continue
+                    (anni if x.is_dir() and RE_ANNO.fullmatch(x.name) else altre).append(nfc(x.name))
+                d.update(anni=anni, altre=altre)
+            out.append(d)
+        return out
+
+    def server_ok(self):
+        return os.path.isdir(self.server)
+
+    @staticmethod
+    def risolvi(radice, rel, serve_sotto=True):
+        """Percorso scelto nella pagina -> percorso reale, sempre dentro la radice."""
+        parti = [p for p in (rel or "").split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parti):
+            raise ErroreIngest(f"percorso non valido: {rel}")
+        if serve_sotto and not parti:
+            raise ErroreIngest("scegli una cartella, non la radice")
+        base = os.path.realpath(radice)
+        p = os.path.realpath(os.path.join(base, *parti))
+        if p != base and not p.startswith(base + os.sep):
+            raise ErroreIngest(f"percorso fuori dalla radice: {rel}")
+        return p, "/".join(parti)
+
+    def sfoglia(self, quale, rel):
+        radice = self.sorgente if quale == "sorgente" else self.server
+        p, rel = self.risolvi(radice, rel, serve_sotto=False)
+        cartelle = []
+        if os.path.isdir(p):
+            for e in sorted(os.scandir(p), key=lambda e: e.name.lower()):
+                if e.name.startswith(".") or da_escludere(e.name) or not e.is_dir():
+                    continue
+                cartelle.append(nfc(e.name))
+                if len(cartelle) >= 3000:
+                    break
+        return {"percorso": rel, "esiste": os.path.isdir(p), "cartelle": cartelle}
+
+    def preferenze(self):
+        try:
+            with open(os.path.join(self.dati, "preferenze.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def occupato(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def _avvia(self, funzione, *args):
+        if self.occupato():
+            raise ErroreIngest("c'è già un lavoro in corso")
+        self.stato.annulla = False
+        self._thread = threading.Thread(target=funzione, args=args, daemon=True)
+        self._thread.start()
+
+    def _campionatore(self):
+        while self.occupato():
+            self.stato.campiona()
+            time.sleep(1)
+
+    def _apri_log(self, tipo):
+        ora = time.strftime("%Y-%m-%d_%H%M")
+        cartella = os.path.join(self.dati, "rapporti", f"{ora}_{tipo}_{self.disco}")
+        os.makedirs(cartella, exist_ok=True)
+        if self.stato.file_log:
+            self.stato.file_log.close()
+        self.stato.file_log = open(os.path.join(cartella, "log.txt"), "a", encoding="utf-8")
+        return cartella
+
+    def _inizia_fase(self, fase, titolo, totale):
+        s = self.stato
+        with s.lock:
+            s.fase, s.titolo, s.totale, s.fatti = fase, titolo, totale, 0
+            s.inizio = time.time()
+            s.campioni.clear()
+            s.corrente = s.sotto = ""
+        threading.Thread(target=self._campionatore, daemon=True).start()
+
+    def _controlla(self):
+        if self.stato.annulla:
+            raise Annullato()
+
+    # ---------- analisi ----------
+    def avvia_analisi(self, sorgente_rel, dest_rel):
+        if self.occupato():
+            raise ErroreIngest("c'è già un lavoro in corso")
+        if not self.server_ok():
+            raise ErroreIngest(f"non trovo {self.server}: l'array è avviato?")
+        radice, sorgente_rel = self.risolvi(self.sorgente, sorgente_rel)
+        dst, dest_rel = self.risolvi(self.server, dest_rel)
+        if not os.path.isdir(radice):
+            raise ErroreIngest(f"la cartella di partenza non esiste: {sorgente_rel}")
+        if not os.path.isdir(dst):
+            raise ErroreIngest(f"la cartella di arrivo non esiste: {dest_rel}")
+        self.src_rel, self.src_dir, self.dst_rel, self.dst_dir = sorgente_rel, radice, dest_rel, dst
+        self.ripristina()
+        disco = sorgente_rel.split("/")[0]
+        self.disco = re.sub(r"[^\w.-]+", "_", disco)
+        with open(os.path.join(self.dati, "preferenze.json"), "w", encoding="utf-8") as f:
+            json.dump({"sorgente": sorgente_rel, "destinazione": dest_rel}, f, ensure_ascii=False)
+        self.analisi = None
+        self.risultato = None
+        self._avvia(self._analizza, disco, radice)
+
+    def _elementi_ssd(self, radice):
+        """Sessioni dell'SSD: 1_wip/<anno>/<voce> e, fuori dagli anni, 1_wip/<voce>."""
+        voci = []
+        for e in sorted(os.scandir(radice), key=lambda e: e.name):
+            if da_escludere(e.name) or e.name.startswith("."):
+                continue
+            if e.is_dir() and RE_ANNO.fullmatch(e.name):
+                for c in sorted(os.scandir(e.path), key=lambda c: c.name):
+                    if da_escludere(c.name) or c.name.startswith("."):
+                        continue
+                    voci.append((nfc(e.name), c))
+            else:
+                voci.append(("", e))
+        return voci
+
+    def _indice_server(self):
+        """Nomi in 1_wip del server (anno/voce e voci sciolte), per trovare zip e nomi simili."""
+        idx = []
+        for e in os.scandir(self.dst_dir):
+            if da_escludere(e.name) or e.name.startswith("."):
+                continue
+            if e.is_dir() and RE_ANNO.fullmatch(e.name):
+                for c in os.scandir(e.path):
+                    if not da_escludere(c.name) and not c.name.startswith("."):
+                        idx.append(f"{nfc(e.name)}/{nfc(c.name)}")
+            else:
+                idx.append(nfc(e.name))
+        return idx
+
+    def _analizza(self, disco, radice):
+        s = self.stato
+        cartella = self._apri_log("analisi")
+        try:
+            voci = self._elementi_ssd(radice)
+            # Totale da leggere: archivi senza indice in cache + numero di cartelle (peso 1 MB l'una)
+            totale = 0
+            for _, e in voci:
+                if e.is_file() and RE_ARCHIVIO.search(e.name):
+                    if not self._indice_in_cache(disco, e):
+                        totale += e.stat().st_size
+                else:
+                    totale += 1 << 20
+            self._inizia_fase("analisi", f"Analisi di {self.src_rel}", totale)
+            s.log(f"Inizio l'analisi: {self.src_rel} ({len(voci)} voci) confrontato con {self.dst_rel} sul server. Solo lettura: non scrivo niente.")
+            idx_server = self._indice_server()
+            elementi = []
+            for n, (anno, e) in enumerate(voci, 1):
+                self._controlla()
+                rel = f"{anno}/{nfc(e.name)}" if anno else nfc(e.name)
+                with s.lock:
+                    s.corrente = rel
+                    s.sotto = f"voce {n} di {len(voci)}"
+                try:
+                    el = self._analizza_voce(disco, anno, e, rel, idx_server)
+                except Annullato:
+                    raise
+                except Exception as ex:  # una voce rotta non ferma le altre
+                    el = {"id": len(elementi), "rel": rel, "forma": "?", "stato": "errore",
+                          "avvisi": [f"errore durante l'analisi: {ex}"]}
+                    s.log(f"{rel}: ERRORE {ex}", "errore")
+                el["id"] = len(elementi)
+                elementi.append(el)
+            self._controlla_destinazioni(elementi)
+            self.analisi = self._riepilogo(disco, elementi)
+            with open(os.path.join(cartella, "analisi.json"), "w", encoding="utf-8") as f:
+                json.dump({"pubblico": self.analisi}, f, ensure_ascii=False, indent=1)
+            r = self.analisi["conteggi"]
+            s.log("Analisi finita: " + ", ".join(f"{k} {v}" for k, v in r.items() if v) + ".", "ok")
+            with s.lock:
+                s.fase = "riepilogo"
+        except Annullato:
+            s.log("Analisi interrotta.", "avviso")
+            with s.lock:
+                s.fase = "pronto"
+        except Exception as ex:
+            s.log(f"Analisi fallita: {ex}", "errore")
+            with s.lock:
+                s.fase = "pronto"
+
+    def _chiave_indice(self, disco, e):
+        st = e.stat()
+        k = f"{disco}|{nfc(e.path)}|{st.st_size}|{st.st_mtime_ns}"
+        return hashlib.sha1(k.encode()).hexdigest()
+
+    def _indice_in_cache(self, disco, e):
+        return os.path.exists(os.path.join(self.dati, "indici", self._chiave_indice(disco, e) + ".json"))
+
+    def _analizza_voce(self, disco, anno, e, rel, idx_server):
+        s = self.stato
+        nome = nfc(e.name)
+        el = {"rel": rel, "avvisi": [], "simili": []}
+        interno = {"percorso": e.path}
+        if e.is_dir():
+            el["forma"] = "cartella"
+            src, src_dirs, residui_src, doppi = scansiona(e.path)
+            if doppi:
+                el["avvisi"].append(f"{len(doppi)} nomi uguali dopo la normalizzazione degli accenti: {doppi[:3]}")
+            dest = rel
+            el["dim_sorgente"] = sum(v[0] for v in src.values())
+            s.avanza(1 << 20)
+        elif e.is_file() and RE_ARCHIVIO.search(e.name):
+            el["forma"] = "archivio"
+            el["dim_sorgente"] = e.stat().st_size
+            src, src_dirs, cima, interno["hash_src"] = self._leggi_indice(disco, e, rel)
+            if cima:
+                dest = f"{anno}/{cima}" if anno else cima
+                stelo = RE_ARCHIVIO.sub("", nome)
+                if cima != stelo:
+                    el["avvisi"].append(f"il nome dell'archivio ({stelo}) è diverso dalla cartella che contiene ({cima}): uso {cima}")
+            else:
+                stelo = RE_ARCHIVIO.sub("", nome)
+                dest = f"{anno}/{stelo}" if anno else stelo
+                el["avvisi"].append("l'archivio non contiene un'unica cartella: estraggo il contenuto in una cartella con il nome dell'archivio")
+            interno["cima"] = cima
+        elif e.is_file() and RE_ALTRI_ARCHIVI.search(e.name):
+            el.update(forma="altro archivio", stato="errore", dim_sorgente=e.stat().st_size)
+            el["avvisi"].append("formato di archivio non gestito (solo .tzst / .tar.zst): copialo a mano o comprimilo in .tzst")
+            s.avanza(1 << 20)
+            return el
+        elif e.is_file():
+            # file sciolto in 1_wip/<anno>/: si copia così com'è
+            el["forma"] = "file"
+            st = e.stat()
+            src = {nome: (st.st_size, st.st_mtime, e.path)}
+            src_dirs = set()
+            dest = anno
+            el["dim_sorgente"] = st.st_size
+            s.avanza(1 << 20)
+        else:
+            el.update(forma="?", stato="errore")
+            el["avvisi"].append("tipo di voce non riconosciuto (link?)")
+            return el
+
+        el["dest"] = dest
+        el["n_file"] = len(src)
+        el["byte_espansi"] = sum(v[0] for v in src.values())
+        dest_dir = os.path.join(self.dst_dir, dest) if dest else self.dst_dir
+        interno.update(src=src, src_dirs=src_dirs, dest_dir=dest_dir)
+
+        # Stato sul server
+        if el["forma"] == "file":
+            p = os.path.join(dest_dir, nome)
+            dst = {}
+            if os.path.isfile(p):
+                st = os.stat(p)
+                dst[nome] = (st.st_size, st.st_mtime, p)
+            residui = []
+            esiste = bool(dst)
+        else:
+            esiste = os.path.isdir(dest_dir)
+            dst, _, residui, _ = scansiona(dest_dir) if esiste else ({}, set(), [], [])
+        interno["dst"] = dst
+        pronti = {r["tmp"] for r in self.riprendibili.values()}
+        riusabili = [p for p in residui if p in pronti]
+        altri = [p for p in residui if p not in pronti]
+        interno["residui"] = altri
+        incompleta = bool(esiste and el["forma"] != "file" and os.path.exists(os.path.join(dest_dir, MARCATORE)))
+        if incompleta:
+            el["avvisi"].append("una copia precedente di questa sessione si è interrotta: i file già copiati e verificati sono a posto, copio solo quello che manca")
+        if riusabili:
+            el["avvisi"].append(f"{len(riusabili)} file già scritti e verificati in una copia interrotta: alla ripresa non si riscrivono")
+        if [p for p in altri if p.endswith(SUFF_TMP)]:
+            el["avvisi"].append("file temporanei di una copia interrotta: li tolgo quando copio questa sessione")
+        if [p for p in altri if p.endswith(SUFF_OLD)]:
+            el["avvisi"].append(f"file *{SUFF_OLD} rimasti da una sostituzione interrotta: controllali a mano")
+
+        # .zip della stessa sessione sul server, e sessioni con la stessa data
+        dnome = dest.split("/")[-1] if dest else ""
+        zip_server = [x for x in idx_server if x.lower() in (f"{dest}.zip".lower(),)]
+        m = RE_DATA.match(dnome)
+        if m and el["forma"] != "file":
+            for x in idx_server:
+                ultimo = x.split("/")[-1]
+                if ultimo.startswith(m.group(1)) and x != dest and x not in zip_server:
+                    el["simili"].append(x)
+
+        # Confronto
+        hash_src = interno.get("hash_src", {})
+        conf = self._confronta(src, dst, hash_src, el, interno)
+        el.update(conf)
+        if not esiste and zip_server:
+            el["stato"] = "zip_server"
+            el["avvisi"].append(f"sul server questa sessione è ancora compressa: {zip_server[0]}. Prima si espande lo zip, poi si confronta")
+        elif not esiste:
+            el["stato"] = "nuova"
+            if el["simili"]:
+                el["avvisi"].append("sul server c'è una sessione con la stessa data e un altro nome (versione vecchia?): " + ", ".join(el["simili"][:3]))
+        elif el["recenti_server"]:
+            el["stato"] = "conflitto"
+        elif incompleta:
+            el["stato"] = "da_completare"
+        elif el["nuovi"] or el["cambiati"]:
+            el["stato"] = "aggiornata"
+        else:
+            el["stato"] = "identica"
+        el["byte_da_scrivere"] = sum(src[r][0] for r in el["nuovi"] + el["cambiati"])
+        self._interno[rel] = interno
+        s.log(self._frase_voce(el), "ok" if el["stato"] in ("identica",) else "info")
+        return el
+
+    def _frase_voce(self, el):
+        f = {"nuova": "nuova, non c'è sul server", "identica": "identica a quella del server",
+             "aggiornata": "aggiornata sull'SSD", "da_completare": "copia interrotta, da completare", "conflitto": "CONFLITTO: sul server ci sono file più recenti",
+             "zip_server": "sul server è ancora .zip"}[el["stato"]]
+        extra = []
+        if el["stato"] != "nuova":
+            for k, n in (("nuovi", "file nuovi"), ("cambiati", "cambiati"), ("recenti_server", "più recenti sul server"),
+                         ("solo_server", "solo sul server")):
+                if el[k]:
+                    extra.append(f"{len(el[k])} {n}")
+            if el.get("uguali_contenuto"):
+                extra.append(f"{el['uguali_contenuto']} uguali nel contenuto ma con data diversa")
+        return f"{el['rel']} ({el['forma']}, {el['n_file']} file, {mb(el['byte_espansi'])}): {f}" + (f" — {', '.join(extra)}" if extra else "")
+
+    def _confronta(self, src, dst, hash_src, el, interno):
+        nuovi, cambiati, recenti, uguali, uguali_cont = [], [], [], 0, 0
+        for r, (dim, mt, _) in sorted(src.items()):
+            d = dst.get(r)
+            if d is None:
+                nuovi.append(r)
+                continue
+            if d[0] == dim and abs(d[1] - mt) <= TOLLERANZA_DATA:
+                uguali += 1
+                continue
+            if d[0] == dim:
+                # stessa dimensione, data diversa: decide il contenuto
+                hs = hash_src.get(r)
+                if hs is None and el["forma"] in ("cartella", "file"):
+                    hs = hash_file(src[r][2])
+                if hs is not None and hs == hash_file(d[2]):
+                    uguali_cont += 1
+                    continue
+            if d[1] > mt + TOLLERANZA_DATA:
+                recenti.append(r)
+            else:
+                cambiati.append(r)
+        solo = sorted(r for r in dst if r not in src) if el["forma"] != "file" else []
+        return {"nuovi": nuovi, "cambiati": cambiati, "recenti_server": recenti,
+                "solo_server": solo, "uguali": uguali, "uguali_contenuto": uguali_cont}
+
+    def _leggi_indice(self, disco, e, rel):
+        """Elenco dei file dentro un .tzst: dalla cache se l'archivio non è cambiato, altrimenti
+        lettura completa (decompressione al volo). Calcola anche l'hash dei file che hanno la
+        stessa dimensione ma una data diversa rispetto al server, così il confronto è sul contenuto."""
+        s = self.stato
+        chiave = self._chiave_indice(disco, e)
+        pc = os.path.join(self.dati, "indici", chiave + ".json")
+        anno = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        if os.path.exists(pc):
+            with open(pc, encoding="utf-8") as f:
+                c = json.load(f)
+            src = {k: (v[0], v[1], None) for k, v in c["file"].items()}
+            interno_hash = c.get("hash", {})
+            cima = c.get("cima")
+            # servono hash che non abbiamo? allora si rilegge
+            dest_dir = os.path.join(self.dst_dir, f"{anno}/{cima}" if anno else cima) if cima else None
+            mancano = False
+            if dest_dir and os.path.isdir(dest_dir):
+                dst, _, _, _ = scansiona(dest_dir)
+                for r, (dim, mt, _) in src.items():
+                    d = dst.get(r)
+                    if d and d[0] == dim and abs(d[1] - mt) > TOLLERANZA_DATA and r not in interno_hash:
+                        mancano = True
+                        break
+            if not mancano:
+                s.log(f"{rel}: elenco dei file dalla cache (archivio non cambiato dall'ultima lettura)")
+                return src, set(c.get("cartelle", [])), cima, interno_hash
+        s.log(f"{rel}: leggo l'archivio per intero ({mb(e.stat().st_size)})…")
+        t0 = time.time()
+        file, cartelle, hashes = {}, set(), {}
+        cima_tent, cime = None, set()
+        dst_cache = {}
+
+        def dst_per(cima):
+            if cima not in dst_cache:
+                dd = os.path.join(self.dst_dir, f"{anno}/{cima}" if anno else cima)
+                dst_cache[cima] = scansiona(dd)[0] if os.path.isdir(dd) else {}
+            return dst_cache[cima]
+
+        with FlussoArchivio(e.path, s.avanza) as flusso:
+            tf = tarfile.open(fileobj=flusso, mode="r|")
+            for m in tf:
+                self._controlla()
+                parti = parti_sicure(m.name)
+                if not parti or any(da_escludere(p) for p in parti):
+                    continue
+                cime.add(parti[0])
+                if cima_tent is None:
+                    cima_tent = parti[0]
+                rel_m = "/".join(parti)
+                if m.isdir():
+                    cartelle.add(rel_m)
+                    continue
+                if not m.isfile():
+                    continue
+                file[rel_m] = (m.size, float(m.mtime))
+                if len(parti) > 1:
+                    d = dst_per(parti[0]).get("/".join(parti[1:]))
+                    if d and d[0] == m.size and abs(d[1] - m.mtime) > TOLLERANZA_DATA:
+                        h = hashlib.blake2b()
+                        fo = tf.extractfile(m)
+                        while True:
+                            b = fo.read(CHUNK)
+                            if not b:
+                                break
+                            h.update(b)
+                        hashes[rel_m] = h.hexdigest()
+            flusso.svuota()
+        un_cima = len(cime) == 1 and all("/" in k for k in file)
+        cima = cima_tent if un_cima else None
+        if cima:
+            nf = {k.split("/", 1)[1]: v for k, v in file.items()}
+            nh = {k.split("/", 1)[1]: v for k, v in hashes.items()}
+            nc = sorted(k.split("/", 1)[1] for k in cartelle if "/" in k)
+        else:
+            nf, nh, nc = file, {}, sorted(cartelle)
+        with open(pc + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"archivio": rel, "cima": cima, "file": nf, "cartelle": nc, "hash": nh}, f, ensure_ascii=False)
+        os.replace(pc + ".tmp", pc)
+        dt = time.time() - t0
+        s.log(f"{rel}: archivio letto in {durata(dt)} ({mb(e.stat().st_size / max(dt, 0.001))}/s), checksum zstd corretto, {len(nf)} file")
+        return {k: (v[0], v[1], None) for k, v in nf.items()}, set(nc), cima, nh
+
+    def _controlla_destinazioni(self, elementi):
+        visti = {}
+        for el in elementi:
+            if el.get("stato") == "errore" or el.get("forma") == "file":
+                continue
+            d = el.get("dest", "").lower()
+            if d in visti:
+                for x in (el, visti[d]):
+                    x["stato"] = "errore"
+                    x["avvisi"].append(f"due voci dell'SSD finirebbero nella stessa cartella del server: {el['dest']}")
+            else:
+                visti[d] = el
+
+    def _riepilogo(self, disco, elementi):
+        conteggi = {k: 0 for k in ("nuova", "da_completare", "aggiornata", "identica", "conflitto", "zip_server", "errore")}
+        for el in elementi:
+            for k in ("nuovi", "cambiati", "recenti_server", "solo_server", "avvisi", "simili"):
+                el.setdefault(k, [])
+            for k in ("n_file", "byte_espansi", "byte_da_scrivere", "dim_sorgente", "uguali", "uguali_contenuto"):
+                el.setdefault(k, 0)
+            el.setdefault("dest", "")
+            conteggi[el["stato"]] = conteggi.get(el["stato"], 0) + 1
+            el["selezionata"] = el["stato"] in ("nuova", "aggiornata", "da_completare")
+            el["selezionabile"] = el["stato"] in ("nuova", "aggiornata", "da_completare", "conflitto")
+        st = os.statvfs(self.dst_dir)
+        return {
+            "disco": disco, "sorgente": self.src_rel, "destinazione": self.dst_rel, "quando": time.time(), "elementi": elementi, "conteggi": conteggi,
+            "libero_server": st.f_bavail * st.f_frsize, "velocita": self._velocita_note(),
+        }
+
+    def _velocita_note(self):
+        p = os.path.join(self.dati, "velocita.json")
+        v = {"lettura_archivi": 250e6, "scrittura": 120e6, "verifica": 150e6, "misurate": False}
+        if os.path.exists(p):
+            try:
+                with open(p) as f:
+                    v.update(json.load(f), misurate=True)
+            except (OSError, ValueError):
+                pass
+        return v
+
+    # ---------- copia ----------
+    def avvia_copia(self, scelte):
+        """scelte: {rel: {"elimina_solo_server": bool}}; si copiano solo voci analizzate e selezionabili."""
+        if not self.analisi:
+            raise ErroreIngest("prima serve un'analisi")
+        el = {e["rel"]: e for e in self.analisi["elementi"]}
+        lista = []
+        for rel, opz in scelte.items():
+            e = el.get(rel)
+            if not e or not e.get("selezionabile"):
+                raise ErroreIngest(f"voce non copiabile: {rel}")
+            lista.append((e, opz or {}))
+        if not lista:
+            raise ErroreIngest("nessuna sessione selezionata")
+        self.risultato = None
+        self._avvia(self._copia, lista)
+
+    def _copia(self, lista):
+        s = self.stato
+        cartella = self._apri_log("copia")
+        ora = time.strftime("%Y-%m-%d_%H%M%S")
+        manifest_p = os.path.join(self.dati, "manifest", f"{ora[:15]}_{self.disco}.b2")
+        giornale = Giornale(os.path.join(self.dati, "giornale", f"{ora}.jsonl"))
+        esiti, fermata = [], None
+        # unità di lavoro: byte letti dall'SSD (compressi, per gli archivi) + byte riletti in verifica
+        totale = 0
+        for e, opz in lista:
+            scritti = e["byte_da_scrivere"] + (sum(self._interno[e["rel"]]["src"][r][0] for r in e["recenti_server"]) if e["stato"] == "conflitto" else 0)
+            totale += (e["dim_sorgente"] if e["forma"] == "archivio" else scritti) + scritti
+        self._inizia_fase("copia", f"Copia da {self.src_rel}", totale)
+        s.log(f"Inizio la copia: {len(lista)} sessioni. Ogni file si scrive con un nome temporaneo, si rilegge dal disco "
+              f"e si confronta l'hash; solo allora prende il suo nome definitivo. Se salta la corrente o si scollega l'SSD, "
+              f"quello che è già a posto resta a posto e alla ripresa si continua da lì.")
+        t_scr = t_ver = 0.0
+        b_tot = 0
+        with open(manifest_p, "a", encoding="utf-8") as manifest:
+            for i, (e, opz) in enumerate(lista, 1):
+                with s.lock:
+                    s.corrente = e["rel"]
+                    s.sotto = f"sessione {i} di {len(lista)}"
+                t0 = time.time()
+                self._parziale = {"file": 0, "byte": 0}
+                try:
+                    st = self._copia_voce(e, opz, manifest, manifest_p, giornale, i, len(lista))
+                    esiti.append({"rel": e["rel"], "esito": "ok", **st, "secondi": time.time() - t0})
+                    t_scr += st["t_scrittura"]
+                    t_ver += st["t_verifica"]
+                    b_tot += st["byte"]
+                except Annullato:
+                    esiti.append({"rel": e["rel"], "esito": "interrotta", **self._parziale})
+                    s.log(f"{e['rel']}: interrotta. I file già copiati e verificati restano: con una nuova analisi la sessione "
+                          f"risulta «da completare» e si riprende da lì.", "avviso")
+                    esiti += [{"rel": x["rel"], "esito": "non eseguita"} for x, _ in lista[i:]]
+                    break
+                except Exception as ex:
+                    if not raggiungibile(self.src_dir):
+                        fermata = "ssd"
+                    elif not raggiungibile(self.dst_dir):
+                        fermata = "server"
+                    esiti.append({"rel": e["rel"], "esito": "errore", "motivo": str(ex), **self._parziale})
+                    if fermata:
+                        s.log(("L'SSD non risponde più (scollegato?)." if fermata == "ssd" else "La cartella di arrivo sul server non risponde più.")
+                              + f" Mi fermo. I file già copiati e verificati restano ({self._parziale['file']} in questa sessione): "
+                              "ricollega, rimonta e fai una nuova analisi per riprendere.", "errore")
+                        esiti += [{"rel": x["rel"], "esito": "non eseguita"} for x, _ in lista[i:]]
+                        break
+                    s.log(f"{e['rel']}: ERRORE — {ex}", "errore")
+        giornale.chiudi()
+        self.ripristina(silenzioso=True)  # chiude il giornale: restano solo i file pronti per una ripresa
+        if b_tot and t_scr and t_ver:
+            v = self._velocita_note()
+            v.update(scrittura=b_tot / t_scr, verifica=b_tot / t_ver)
+            v.pop("misurate", None)
+            with open(os.path.join(self.dati, "velocita.json"), "w") as f:
+                json.dump(v, f)
+        ok = [x["rel"] for x in esiti if x["esito"] == "ok"]
+        identiche = [x["rel"] for x in self.analisi["elementi"] if x["stato"] == "identica"]
+        self.risultato = {
+            "esiti": esiti, "manifest": os.path.basename(manifest_p), "cartella": os.path.basename(cartella),
+            "cancellabili": sorted(identiche + ok), "durata": time.time() - s.inizio, "fermata": fermata,
+        }
+        with open(os.path.join(cartella, "risultato.json"), "w", encoding="utf-8") as f:
+            json.dump(self.risultato, f, ensure_ascii=False, indent=1)
+        s.log(f"Fine: {len(ok)} sessioni copiate e verificate su {len(lista)}, in {durata(self.risultato['durata'])}. "
+              f"Manifest: {self.risultato['manifest']}.", "ok" if len(ok) == len(lista) else "avviso")
+        with s.lock:
+            s.fase = "fine"
+            s.corrente = s.sotto = ""
+
+    def _copia_voce(self, e, opz, manifest, manifest_p, giornale, i, n):
+        s = self.stato
+        rel = e["rel"]
+        it = self._interno[rel]
+        src, dest_dir = it["src"], it["dest_dir"]
+        da_scrivere = set(e["nuovi"]) | set(e["cambiati"])
+        if e["stato"] == "conflitto":
+            da_scrivere |= set(e["recenti_server"])
+        archivio_id = None
+        if e["forma"] == "archivio":
+            st = os.stat(it["percorso"])
+            archivio_id = f"{nfc(it['percorso'])}|{st.st_size}|{st.st_mtime_ns}"
+        s.log(f"[{i}/{n}] {rel} → {self.dst_rel}/{e['dest']}: {len(da_scrivere)} file da scrivere ({mb(sum(src[r][0] for r in da_scrivere))})")
+        if not raggiungibile(self.dst_dir):
+            raise ErroreIngest(f"la cartella di arrivo {self.dst_rel} non è raggiungibile")
+        create, staged = [], []
+        fatti = self._parziale
+        marcatore = os.path.join(dest_dir, MARCATORE) if e["forma"] != "file" else None
+        t_ver = [0.0]
+        t0 = time.time()
+
+        def crea(d):
+            """Come makedirs, ma si ricorda ogni cartella creata (per toglierla se resta vuota)."""
+            mancanti = []
+            while not os.path.isdir(d):
+                mancanti.append(d)
+                d = os.path.dirname(d)
+            for x in reversed(mancanti):
+                os.mkdir(x, 0o777)
+                os.chmod(x, 0o777)
+                create.append(x)
+
+        def voce_manifest(r):
+            return "/".join(x for x in (self.dst_rel, e["dest"], r) if x)
+
+        def scrivi(fonte, r, dim, mtime, conta):
+            """Nome temporaneo -> scrittura con hash -> fsync -> rilettura dal disco -> confronto.
+            Ritorna (tmp, finale, hash) solo se la copia è identica."""
+            self._controlla()
+            fin = os.path.join(dest_dir, r)
+            crea(os.path.dirname(fin))
+            tmp = nome_tmp(fin, SUFF_TMP)
+            if os.path.lexists(tmp):
+                os.unlink(tmp)  # avanzo di un tentativo precedente
+            giornale.scrivi(t="inizio", tmp=tmp)
+            with s.lock:
+                s.sotto = f"sessione {i} di {n} — scrivo {r}"
+            h = hashlib.blake2b()
+            letti = 0
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            with os.fdopen(fd, "wb") as out:
+                while True:
+                    b = fonte.read(CHUNK)
+                    if not b:
+                        break
+                    h.update(b)
+                    out.write(b)
+                    letti += len(b)
+                    if conta:
+                        s.avanza(len(b))
+                    self._controlla()
+                out.flush()
+                os.fsync(out.fileno())
+                dimentica_cache(out.fileno())
+            if letti != dim:
+                raise ErroreIngest(f"{r}: letti {letti} byte invece di {dim} (il file è cambiato dopo l'analisi?)")
+            os.chmod(tmp, 0o666)
+            os.utime(tmp, (mtime, mtime))
+            hd = h.hexdigest()
+            with s.lock:
+                s.sotto = f"sessione {i} di {n} — verifico {r}"
+            tv = time.time()
+            h2 = hash_file(tmp, s.avanza, lambda: s.annulla)
+            t_ver[0] += time.time() - tv
+            if h2 != hd:
+                raise ErroreIngest(f"{r}: l'hash riletto non corrisponde (scritto {hd[:16]}…, riletto {h2[:16]}…)")
+            giornale.scrivi(t="ok", tmp=tmp, fin=fin, size=dim, mtime=mtime, hash=hd, archivio=archivio_id,
+                            manifest=manifest_p, voce=voce_manifest(r))
+            return tmp, fin, hd
+
+        def definitivo(tmp, fin, h, r, dim):
+            """Il file verificato prende il suo nome. Il giornale permette di finire il lavoro dopo un blackout."""
+            vecchio = nome_tmp(fin, SUFF_OLD) if os.path.lexists(fin) else None
+            giornale.scrivi(t="commit", tmp=tmp, fin=fin, old=vecchio, size=dim, hash=h,
+                            manifest=manifest_p, voce=voce_manifest(r))
+            sostituisci(tmp, fin, vecchio)
+            riga_manifest(manifest, h, voce_manifest(r))
+            manifest.flush()
+            os.fsync(manifest.fileno())
+            giornale.scrivi(t="fatto", tmp=tmp)
+            fatti["file"] += 1
+            fatti["byte"] += dim
+            self.riprendibili.pop(fin, None)
+            s.log(f"  {'sostituito' if vecchio else 'scritto'} e verificato: {r} ({mb(dim)})")
+
+        try:
+            if marcatore:
+                crea(dest_dir)
+                if not os.path.exists(marcatore):
+                    with open(marcatore, "w", encoding="utf-8") as f:
+                        f.write(f"Copia in corso dal {time.strftime('%d/%m/%Y %H:%M')} da {self.src_rel}/{rel}.\n"
+                                "Se questo file c'è, la copia non è finita: rifare l'analisi con gigio-ingest.\n")
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.chmod(marcatore, 0o666)
+                for c in sorted(it["src_dirs"]):
+                    crea(os.path.join(dest_dir, c))
+            # file temporanei di tentativi precedenti che non si possono riusare
+            pronti = {r["tmp"] for r in self.riprendibili.values()}
+            for p in it.get("residui", []):
+                if p.endswith(SUFF_TMP) and p not in pronti and os.path.lexists(p):
+                    os.unlink(p)
+
+            if e["forma"] == "archivio":
+                riusa = {}
+                for fin, r in list(self.riprendibili.items()):
+                    if fin.startswith(dest_dir + os.sep):
+                        if r.get("archivio") == archivio_id:
+                            riusa[fin] = r
+                        else:  # scritto da un'altra versione dell'archivio: non vale più
+                            if os.path.lexists(r["tmp"]):
+                                os.unlink(r["tmp"])
+                            giornale.scrivi(t="scartato", tmp=r["tmp"])
+                            del self.riprendibili[fin]
+                riusati = 0
+                cima = it.get("cima")
+                with FlussoArchivio(it["percorso"], s.avanza) as flusso:
+                    tf = tarfile.open(fileobj=flusso, mode="r|")
+                    for m in tf:
+                        self._controlla()
+                        parti = parti_sicure(m.name)
+                        if not parti or any(da_escludere(p) for p in parti) or not m.isfile():
+                            continue
+                        if cima:
+                            if parti[0] != cima or len(parti) < 2:
+                                continue
+                            parti = parti[1:]
+                        r = "/".join(parti)
+                        if r not in da_scrivere:
+                            continue
+                        if m.size != src[r][0]:
+                            raise ErroreIngest(f"{r}: dimensione diversa dall'analisi (archivio cambiato?)")
+                        fin = os.path.join(dest_dir, r)
+                        rr = riusa.get(fin)
+                        if (rr and rr["size"] == m.size and abs(rr["mtime"] - float(m.mtime)) < 0.001
+                                and os.path.isfile(rr["tmp"]) and os.path.getsize(rr["tmp"]) == m.size):
+                            staged.append((rr["tmp"], fin, rr["hash"], r, m.size))
+                            giornale.scrivi(**rr)
+                            s.avanza(m.size)  # verificato nella copia precedente
+                            riusati += 1
+                            continue
+                        staged.append((*scrivi(tf.extractfile(m), r, m.size, float(m.mtime), False), r, m.size))
+                    with s.lock:
+                        s.sotto = f"sessione {i} di {n} — leggo l'archivio fino in fondo (checksum)"
+                    flusso.svuota()  # il checksum zstd di tutto l'archivio
+                s.log("  archivio letto fino in fondo: checksum zstd corretto"
+                      + (f"; {riusati} file erano già scritti e verificati da una copia precedente" if riusati else ""))
+                mancanti = da_scrivere - {x[3] for x in staged}
+                if mancanti:
+                    raise ErroreIngest(f"{len(mancanti)} file attesi non trovati nell'archivio, es. {sorted(mancanti)[:3]}")
+                for x in staged:
+                    definitivo(*x)
+                staged.clear()
+            else:
+                for r in sorted(da_scrivere):
+                    dim, mt, p = src[r]
+                    st = os.stat(p)
+                    if st.st_size != dim:
+                        raise ErroreIngest(f"{r}: sull'SSD è cambiato dopo l'analisi")
+                    with open(p, "rb") as f:
+                        tmp, fin, h = scrivi(f, r, dim, st.st_mtime, True)
+                    definitivo(tmp, fin, h, r, dim)
+
+            # file solo sul server: si cancellano solo se è stato chiesto per questa sessione
+            eliminati = 0
+            if opz.get("elimina_solo_server") and e["solo_server"]:
+                for r in e["solo_server"]:
+                    p = it["dst"][r][2]
+                    if os.path.isfile(p):
+                        os.unlink(p)
+                        eliminati += 1
+                        s.log(f"  eliminato (c'era solo sul server) {r}", "avviso")
+            if marcatore and os.path.exists(marcatore):
+                os.unlink(marcatore)
+            s.log(f"[{i}/{n}] {rel}: fatto — {fatti['file']} file scritti e verificati ({mb(fatti['byte'])})"
+                  + (f", {eliminati} file eliminati" if eliminati else ""), "ok")
+            return {"file": fatti["file"], "byte": fatti["byte"], "eliminati": eliminati,
+                    "t_scrittura": time.time() - t0 - t_ver[0], "t_verifica": t_ver[0]}
+        except BaseException as ex:
+            dati_rovinati = isinstance(ex, ErroreIngest)
+            if staged and dati_rovinati:
+                # archivio rovinato o cambiato: i file preparati da questo archivio non sono affidabili
+                for x in staged:
+                    if os.path.lexists(x[0]):
+                        os.unlink(x[0])
+                    giornale.scrivi(t="scartato", tmp=x[0])
+                staged.clear()
+            elif staged:
+                s.log(f"  {len(staged)} file già scritti e verificati restano pronti: alla ripresa non si riscrivono", "avviso")
+            if not fatti["file"] and not staged and marcatore:
+                # non è cambiato niente: si torna esattamente a com'era prima
+                try:
+                    os.unlink(marcatore)
+                except OSError:
+                    pass
+                for c in sorted(create, key=len, reverse=True):
+                    try:
+                        os.rmdir(c)
+                    except OSError:
+                        pass
+            raise
+
+
+def riga_manifest(f, h, percorso):
+    """Formato di b2sum (con l'escape di b2sum per i nomi con \\ o a capo)."""
+    if "\\" in percorso or "\n" in percorso:
+        percorso = percorso.replace("\\", "\\\\").replace("\n", "\\n")
+        f.write(f"\\{h}  {percorso}\n")
+    else:
+        f.write(f"{h}  {percorso}\n")

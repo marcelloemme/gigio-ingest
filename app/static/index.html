@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gigio · ingest SSD</title>
+<style>
+  :root {
+    --bg: #f5f4f0; --carta: #ffffff; --testo: #1d1d1b; --tenue: #6b6a65; --linea: #e2e0d9;
+    --accento: #c2410c; --accento-chiaro: #fff1e8;
+    --ok: #15803d; --ok-bg: #ecfdf3; --avviso: #a16207; --avviso-bg: #fef9e7;
+    --errore: #b91c1c; --errore-bg: #fef2f2; --info: #1d4ed8; --info-bg: #eff4ff;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161614; --carta: #1f1f1c; --testo: #ecebe6; --tenue: #9c9a92; --linea: #34332f;
+      --accento: #fb923c; --accento-chiaro: #2c1d12;
+      --ok: #4ade80; --ok-bg: #12261a; --avviso: #facc15; --avviso-bg: #2a2410;
+      --errore: #f87171; --errore-bg: #2d1515; --info: #93b4ff; --info-bg: #161d33;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--testo);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  header { background: var(--carta); border-bottom: 1px solid var(--linea); position: sticky; top: 0; z-index: 5; }
+  .testata { max-width: 1100px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
+  .logo { font-weight: 700; font-size: 17px; letter-spacing: -.01em; }
+  .logo span { color: var(--tenue); font-weight: 400; }
+  .passi { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+  .passo { font-size: 13px; color: var(--tenue); padding: 4px 10px; border-radius: 99px; border: 1px solid var(--linea); }
+  .passo.attivo { color: var(--accento); border-color: var(--accento); background: var(--accento-chiaro); font-weight: 600; }
+  .passo.fatto { color: var(--ok); border-color: transparent; }
+  main { max-width: 1100px; margin: 0 auto; padding: 28px 24px 120px; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -.02em; }
+  h2 { font-size: 18px; margin: 28px 0 10px; }
+  p.lead { font-size: 16px; color: var(--tenue); margin: 0 0 20px; max-width: 760px; }
+  .carta { background: var(--carta); border: 1px solid var(--linea); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; }
+  .disco { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; }
+  .disco .nome { font-size: 22px; font-weight: 700; }
+  .disco .dett { color: var(--tenue); font-size: 14px; }
+  .disco .azioni { margin-left: auto; }
+  button { font: inherit; border-radius: 8px; border: 1px solid var(--linea); background: var(--carta); color: var(--testo);
+    padding: 8px 16px; cursor: pointer; }
+  button:hover { border-color: var(--tenue); }
+  button.primario { background: var(--accento); border-color: var(--accento); color: #fff; font-weight: 600; padding: 10px 22px; }
+  button.primario:hover { filter: brightness(1.08); }
+  button.pericolo { color: var(--errore); border-color: var(--errore); }
+  button:disabled { opacity: .45; cursor: default; filter: none; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
+  .b-ok { background: var(--ok-bg); color: var(--ok); }
+  .b-avviso { background: var(--avviso-bg); color: var(--avviso); }
+  .b-errore { background: var(--errore-bg); color: var(--errore); }
+  .b-info { background: var(--info-bg); color: var(--info); }
+  .b-neutro { background: var(--bg); color: var(--tenue); }
+  .nota { padding: 12px 16px; border-radius: 10px; margin: 12px 0; font-size: 14px; }
+  .nota.ok { background: var(--ok-bg); } .nota.avviso { background: var(--avviso-bg); }
+  .nota.errore { background: var(--errore-bg); } .nota.info { background: var(--info-bg); }
+  .griglia { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
+  .numero { background: var(--carta); border: 1px solid var(--linea); border-radius: 12px; padding: 14px 16px; }
+  .numero .v { font-size: 26px; font-weight: 700; letter-spacing: -.02em; }
+  .numero .e { font-size: 13px; color: var(--tenue); }
+  .numero .s { font-size: 13px; }
+  .barra { height: 14px; background: var(--bg); border: 1px solid var(--linea); border-radius: 99px; overflow: hidden; }
+  .barra > div { height: 100%; background: var(--accento); width: 0; transition: width .6s ease; }
+  .avanz-testa { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; gap: 12px; flex-wrap: wrap; }
+  .perc { font-size: 34px; font-weight: 700; letter-spacing: -.03em; }
+  .metriche { display: flex; gap: 28px; flex-wrap: wrap; margin-top: 12px; font-size: 14px; color: var(--tenue); }
+  .metriche b { color: var(--testo); font-size: 16px; display: block; }
+  .corrente { font-size: 16px; font-weight: 600; margin-top: 16px; word-break: break-word; }
+  .sotto { color: var(--tenue); font-size: 14px; word-break: break-word; }
+  .log { background: #11110f; color: #d6d4cc; font: 12.5px/1.55 var(--mono); border-radius: 10px; padding: 12px 14px;
+    height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .log .ok { color: #6ee7a0; } .log .avviso { color: #fcd34d; } .log .errore { color: #fca5a5; font-weight: 600; }
+  .log .t { color: #77756e; }
+  .log-testa { display: flex; justify-content: space-between; align-items: center; margin: 20px 0 8px; font-size: 14px; color: var(--tenue); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th { text-align: left; font-weight: 600; color: var(--tenue); font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
+    padding: 8px 10px; border-bottom: 1px solid var(--linea); }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--linea); vertical-align: top; }
+  tr.riga { cursor: pointer; } tr.riga:hover td { background: var(--bg); }
+  td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td.nome { font-weight: 600; word-break: break-word; }
+  .piccolo { font-size: 13px; color: var(--tenue); }
+  details.gruppo { background: var(--carta); border: 1px solid var(--linea); border-radius: 12px; margin-bottom: 12px; }
+  details.gruppo > summary { padding: 14px 18px; cursor: pointer; font-weight: 600; display: flex; gap: 10px; align-items: center; list-style: none; }
+  details.gruppo > summary::-webkit-details-marker { display: none; }
+  details.gruppo > summary::before { content: "▸"; color: var(--tenue); transition: transform .15s; }
+  details.gruppo[open] > summary::before { transform: rotate(90deg); }
+  details.gruppo .spiega { padding: 0 18px 10px; color: var(--tenue); font-size: 14px; }
+  details.gruppo .tab { padding: 0 8px 10px; overflow-x: auto; }
+  .dettaglio td { background: var(--bg); }
+  .elenco { font: 12.5px/1.5 var(--mono); max-height: 240px; overflow: auto; background: var(--carta);
+    border: 1px solid var(--linea); border-radius: 8px; padding: 8px 10px; margin: 6px 0 12px; white-space: pre; }
+  .fondo { position: fixed; left: 0; right: 0; bottom: 0; background: var(--carta); border-top: 1px solid var(--linea); z-index: 5; }
+  .fondo .dentro { max-width: 1100px; margin: 0 auto; padding: 14px 24px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .fondo .riass { font-size: 14px; } .fondo .riass b { font-size: 16px; }
+  .fondo .azioni { margin-left: auto; display: flex; gap: 10px; }
+  .velo { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: none; align-items: center; justify-content: center; z-index: 10; padding: 20px; }
+  .velo.aperto { display: flex; }
+  .dialogo { background: var(--carta); border-radius: 14px; max-width: 560px; width: 100%; padding: 24px; box-shadow: 0 20px 60px rgba(0,0,0,.3); }
+  .dialogo h3 { margin: 0 0 10px; font-size: 20px; }
+  .dialogo ul { padding-left: 20px; }
+  .dialogo .azioni { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+  .nascosto { display: none !important; }
+  label.spunta { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; font-size: 13px; }
+  input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accento); }
+  .campo .etichetta { font-weight: 600; margin-bottom: 6px; }
+  .riga-campo { display: flex; align-items: center; gap: 8px; }
+  .riga-campo .prefisso { color: var(--tenue); font: 14px var(--mono); white-space: nowrap; }
+  .riga-campo input { flex: 1; min-width: 0; font: 15px var(--mono); padding: 9px 12px; border-radius: 8px;
+    border: 1px solid var(--linea); background: var(--bg); color: var(--testo); }
+  .riga-campo input:focus { outline: 2px solid var(--accento); outline-offset: -1px; }
+  .freccia { font-size: 22px; color: var(--tenue); margin: 8px 0 4px 10px; }
+  button.chip { padding: 3px 10px; font-size: 13px; border-radius: 99px; }
+  .sf-lista { max-height: 50vh; overflow: auto; border: 1px solid var(--linea); border-radius: 8px; }
+  .sf-voce { padding: 8px 12px; cursor: pointer; border-bottom: 1px solid var(--linea); }
+  .sf-voce:hover { background: var(--bg); }
+  #sf-briciole a { color: var(--accento); cursor: pointer; }
+  code { font-family: var(--mono); font-size: 13px; background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header><div class="testata">
+  <div class="logo">gigio <span>· ingest degli SSD di lavoro</span></div>
+  <div class="passi" id="passi"></div>
+</div></header>
+
+<main>
+  <!-- 1. Benvenuto -->
+  <section id="v-pronto">
+    <h1 id="benv-titolo">Ciao</h1>
+    <p class="lead" id="benv-lead"></p>
+    <div id="benv-dischi"></div>
+    <div class="carta piccolo">
+      <b>Cosa fa questo strumento.</b> Confronta una cartella dell'SSD (per esempio <code>M1/1_wip</code>) con una
+      cartella del server (per esempio <code>documenti/1_wip</code>) e copia quello che manca o è cambiato. Gli archivi <code>.tzst</code>
+      vengono letti direttamente dall'SSD e scompattati dal server: sul server le sessioni stanno sempre espanse.
+      Ogni file viene riletto e confrontato con l'originale (hash BLAKE2b) prima di prendere il suo nome definitivo.
+      Sull'SSD non scrive mai niente.
+    </div>
+  </section>
+
+  <!-- 2/4. Lavoro in corso (analisi o copia) -->
+  <section id="v-lavoro" class="nascosto">
+    <h1 id="lav-titolo"></h1>
+    <p class="lead" id="lav-lead"></p>
+    <div class="carta">
+      <div class="avanz-testa">
+        <div class="perc" id="lav-perc">0%</div>
+        <div class="piccolo" id="lav-byte"></div>
+      </div>
+      <div class="barra"><div id="lav-barra"></div></div>
+      <div class="metriche">
+        <div><b id="lav-vel">—</b>velocità</div>
+        <div><b id="lav-trasc">—</b>trascorso</div>
+        <div><b id="lav-eta">—</b>tempo rimanente (stima)</div>
+      </div>
+      <div class="corrente" id="lav-corrente"></div>
+      <div class="sotto" id="lav-sotto"></div>
+    </div>
+    <div style="display:flex; gap:10px; justify-content:flex-end">
+      <button class="pericolo" id="btn-interrompi">Interrompi</button>
+    </div>
+  </section>
+
+  <!-- 3. Riepilogo -->
+  <section id="v-riepilogo" class="nascosto">
+    <h1>Ecco cosa ho trovato</h1>
+    <p class="lead" id="riep-lead"></p>
+    <div class="griglia" id="riep-numeri"></div>
+    <div id="riep-frase"></div>
+    <div id="riep-gruppi"></div>
+  </section>
+
+  <!-- 5. Fine -->
+  <section id="v-fine" class="nascosto">
+    <h1 id="fine-titolo">Fatto</h1>
+    <p class="lead" id="fine-lead"></p>
+    <div id="fine-corpo"></div>
+  </section>
+
+  <div id="blocco-log" class="nascosto">
+    <div class="log-testa">
+      <span>Cosa sto facendo, in diretta</span>
+      <label class="spunta"><input type="checkbox" id="segui" checked> segui le ultime righe</label>
+    </div>
+    <div class="log" id="log"></div>
+  </div>
+</main>
+
+<div class="fondo nascosto" id="fondo"><div class="dentro">
+  <div class="riass" id="fondo-riass"></div>
+  <div class="azioni">
+    <button id="btn-rianalizza">Rifai l'analisi</button>
+    <button class="primario" id="btn-copia">Avvia la copia</button>
+  </div>
+</div></div>
+
+<div class="velo" id="velo-sf"><div class="dialogo" style="max-width:640px">
+  <h3 id="sf-titolo"></h3>
+  <div class="piccolo" id="sf-briciole" style="margin-bottom:8px"></div>
+  <div id="sf-lista" class="sf-lista"></div>
+  <div class="piccolo" style="margin-top:10px">Scelta: <code id="sf-scelta"></code></div>
+  <div class="azioni"><button id="sf-no">Annulla</button><button class="primario" id="sf-si">Scegli questa cartella</button></div>
+</div></div>
+
+<div class="velo" id="velo"><div class="dialogo">
+  <h3 id="dlg-titolo"></h3>
+  <div id="dlg-corpo"></div>
+  <div class="azioni">
+    <button id="dlg-no">Annulla</button>
+    <button class="primario" id="dlg-si"></button>
+  </div>
+</div></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function byte(n) {
+  if (!n) return "0 B";
+  const u = [["TB", 1e12], ["GB", 1e9], ["MB", 1e6], ["KB", 1e3]];
+  for (const [s, v] of u) if (n >= v) return (n / v).toLocaleString("it-IT", { maximumFractionDigits: n / v < 10 ? 1 : 0 }) + " " + s;
+  return n + " B";
+}
+function durata(s) {
+  if (s == null || !isFinite(s)) return "—";
+  s = Math.round(s);
+  if (s >= 3600) return `${Math.floor(s / 3600)} h ${String(Math.floor(s % 3600 / 60)).padStart(2, "0")} min`;
+  if (s >= 60) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+  return `${s} s`;
+}
+const num = (n) => (n ?? 0).toLocaleString("it-IT");
+async function api(percorso, corpo) {
+  const r = await fetch(percorso, corpo === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corpo) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.errore || r.statusText);
+  return j;
+}
+function chiedi(titolo, html, si) {
+  return new Promise((ok) => {
+    $("dlg-titolo").textContent = titolo; $("dlg-corpo").innerHTML = html; $("dlg-si").textContent = si;
+    $("velo").classList.add("aperto");
+    const fine = (v) => { $("velo").classList.remove("aperto"); $("dlg-si").onclick = $("dlg-no").onclick = null; ok(v); };
+    $("dlg-si").onclick = () => fine(true); $("dlg-no").onclick = () => fine(false);
+  });
+}
+
+const STATI = {
+  nuova:      { t: "Nuove", b: "b-info", e: "Sessioni che sul server non ci sono: verranno copiate per intero (gli archivi vengono scompattati).", sel: true },
+  da_completare: { t: "Copie da completare", b: "b-avviso", e: "Copie interrotte in precedenza (SSD scollegato, corrente mancata o Interrompi). I file già copiati e verificati sono a posto e non si ricopiano: copio solo quello che manca e alla fine la sessione risulta completa.", sel: true },
+  aggiornata: { t: "Aggiornate sull'SSD", b: "b-avviso", e: "Esistono sul server, ma sull'SSD ci sono file nuovi o cambiati: la versione dell'SSD sostituisce quella del server, file per file. I file che ci sono solo sul server restano dove sono, a meno che tu non scelga di eliminarli.", sel: true },
+  conflitto:  { t: "Conflitti", b: "b-errore", e: "Sul server ci sono file più recenti di quelli dell'SSD: forse li hai modificati direttamente sul server. Non le tocco, a meno che tu non le spunti a mano: in quel caso la versione dell'SSD sovrascrive anche i file più recenti.", sel: false },
+  zip_server: { t: "Ancora .zip sul server", b: "b-avviso", e: "Sul server la sessione è compressa in uno .zip: prima va espanso lo zip (funzione che arriverà), poi si confronta. Per ora non le tocco.", sel: false },
+  errore:     { t: "Da guardare", b: "b-errore", e: "Voci che non so gestire o che hanno dato errore durante l'analisi. Non le tocco.", sel: false },
+  identica:   { t: "Identiche", b: "b-ok", e: "Già sul server, uguali file per file (nome, dimensione e data, o contenuto). Non c'è niente da copiare: queste puoi cancellarle dall'SSD quando vuoi.", sel: false },
+};
+const ORDINE = ["nuova", "da_completare", "aggiornata", "conflitto", "zip_server", "errore", "identica"];
+const PASSI = [["pronto", "1 · Disco"], ["analisi", "2 · Analisi"], ["riepilogo", "3 · Riepilogo"], ["copia", "4 · Copia"], ["fine", "5 · Fatto"]];
+
+let S = { ultimo: 0, fase: null, analisi: null, scelte: {}, elimina: {}, risultato: null, log: [] };
+
+function mostraPassi(fase) {
+  const i = PASSI.findIndex((p) => p[0] === fase);
+  $("passi").innerHTML = PASSI.map(([k, t], j) => `<span class="passo ${j === i ? "attivo" : j < i ? "fatto" : ""}">${j < i ? "✓ " : ""}${t}</span>`).join("");
+}
+function vista(id) {
+  for (const v of ["v-pronto", "v-lavoro", "v-riepilogo", "v-fine"]) $(v).classList.toggle("nascosto", v !== id);
+}
+
+// ---------- log ----------
+function aggiungiLog(righe) {
+  if (!righe.length) return;
+  const el = $("log");
+  const frag = document.createDocumentFragment();
+  for (const r of righe) {
+    const d = document.createElement("div");
+    if (r.l !== "info") d.className = r.l;
+    const t = new Date(r.t * 1000).toLocaleTimeString("it-IT");
+    d.innerHTML = `<span class="t">${t}</span>  ${esc(r.s)}`;
+    frag.appendChild(d);
+  }
+  el.appendChild(frag);
+  while (el.childNodes.length > 3000) el.removeChild(el.firstChild);
+  if ($("segui").checked) el.scrollTop = el.scrollHeight;
+}
+
+// ---------- 1. benvenuto: da dove a dove ----------
+function propostaIniziale(st) {
+  const pref = st.preferenze || {};
+  const montati = st.dischi.map((d) => d.nome);
+  const conWip = st.dischi.find((d) => d.ha_wip);
+  let src = "";
+  if (pref.sorgente && montati.includes(pref.sorgente.split("/")[0])) src = pref.sorgente;
+  else if (conWip) src = conWip.nome + "/1_wip";
+  else if (montati.length) src = montati[0];
+  return { sorgente: src, destinazione: pref.destinazione || "documenti/1_wip" };
+}
+function disegnaBenvenuto(st) {
+  const chiave = JSON.stringify([st.server_ok, st.ripristino, st.dischi.map((d) => [d.nome, d.ha_wip, d.sola_lettura, d.totale])]);
+  if (chiave === S.chiaveBenv) return;  // ridisegna solo se cambia qualcosa (niente campi o pulsanti che "saltano")
+  S.chiaveBenv = chiave;
+  if (!st.server_ok) {
+    $("benv-titolo").textContent = "Non vedo le share del server";
+    $("benv-lead").innerHTML = "L'array è avviato? Finché non vedo le share non posso fare niente.";
+    $("benv-dischi").innerHTML = ""; return;
+  }
+  if (!S.form || !S.form.sorgente) S.form = propostaIniziale(st);
+  const rip = st.ripristino ? `<div class="nota avviso">${esc(st.ripristino)} Rifai l'analisi: le sessioni a metà risultano «da completare».</div>` : "";
+  const d = st.dischi;
+  if (!d.length) {
+    $("benv-titolo").textContent = "Collega un SSD";
+    $("benv-lead").innerHTML = "Non vedo nessun disco collegato. Collegalo a una porta USB della scheda nel server, poi in Unraid vai su <b>Main → Unassigned Devices</b> e premi <b>Mount</b>. Questa pagina si aggiorna da sola.";
+  } else {
+    $("benv-titolo").textContent = d.length === 1 ? `Riconosco il disco ${d[0].nome} e sono pronto` : `Riconosco ${d.length} dischi e sono pronto`;
+    $("benv-lead").innerHTML = "Scegli la cartella di partenza sull'SSD e quella di arrivo sul server, poi premi <b>Analizza</b>. L'analisi legge soltanto: non scrive niente, né sull'SSD né sul server. Alla fine ti mostro cosa farei, e decidi tu.";
+  }
+  const chips = d.map((x) => `<button class="chip" data-src="${esc(x.ha_wip ? x.nome + "/1_wip" : x.nome)}">${esc(x.nome)}${x.totale ? ` · ${byte(x.totale)}` : ""}${x.sola_lettura ? " · sola lettura ✓" : ""}</button>`).join(" ");
+  $("benv-dischi").innerHTML = rip + `
+    <div class="carta">
+      <div class="campo">
+        <div class="etichetta">Partenza <span class="piccolo">— una cartella dell'SSD</span></div>
+        <div class="riga-campo"><span class="prefisso">SSD /</span><input id="in-src" value="${esc(S.form.sorgente)}" placeholder="es. M1/1_wip" spellcheck="false"><button data-sfoglia="sorgente">Scegli…</button></div>
+        ${d.length ? `<div class="piccolo" style="margin-top:6px">Dischi collegati: ${chips}</div>` : ""}
+        <div id="avviso-src"></div>
+      </div>
+      <div class="freccia">↓</div>
+      <div class="campo">
+        <div class="etichetta">Arrivo <span class="piccolo">— una cartella del server</span></div>
+        <div class="riga-campo"><span class="prefisso">server /</span><input id="in-dst" value="${esc(S.form.destinazione)}" placeholder="es. documenti/1_wip" spellcheck="false"><button data-sfoglia="destinazione">Scegli…</button></div>
+      </div>
+      <div style="display:flex; align-items:center; gap:16px; margin-top:20px; flex-wrap:wrap">
+        <button class="primario" id="btn-analizza">Analizza</button>
+        <span class="piccolo">Dentro la partenza, le cartelle con il nome di un anno (2024, 2025…) vengono aperte: ogni voce al loro interno è una sessione. Le altre voci sono sessioni a sé. Sul server ritrovi gli stessi percorsi.</span>
+      </div>
+    </div>
+    <div class="piccolo">Gli archivi compressi (.tzst) vanno letti per intero: la prima volta ci vuole circa un'ora per ogni TB di archivi. Quelli che non sono cambiati, le volte successive non si rileggono.</div>`;
+  const aggiornaAvviso = () => {
+    const disco = d.find((x) => x.nome === $("in-src").value.split("/")[0]);
+    $("avviso-src").innerHTML = disco && !disco.sola_lettura
+      ? `<div class="nota avviso">${esc(disco.nome)} è montato in lettura e scrittura. Lo strumento non scrive mai sull'SSD; per una sicurezza in più, in Unassigned Devices puoi attivare <b>Read Only</b> per questo disco e rimontarlo.</div>` : "";
+  };
+  $("in-src").oninput = () => { S.form.sorgente = $("in-src").value.trim(); aggiornaAvviso(); };
+  $("in-dst").oninput = () => { S.form.destinazione = $("in-dst").value.trim(); };
+  for (const c of document.querySelectorAll("[data-src]")) c.onclick = () => { $("in-src").value = S.form.sorgente = c.dataset.src; aggiornaAvviso(); };
+  for (const b of document.querySelectorAll("[data-sfoglia]")) b.onclick = () => sfoglia(b.dataset.sfoglia);
+  aggiornaAvviso();
+  $("btn-analizza").onclick = async () => {
+    const b = $("btn-analizza"); b.disabled = true;
+    try { await api("/api/analizza", { sorgente: S.form.sorgente, destinazione: S.form.destinazione }); }
+    catch (e) { alert(e.message); b.disabled = false; }
+  };
+}
+
+// ---------- scelta di una cartella ----------
+async function sfoglia(quale) {
+  const campo = quale === "sorgente" ? "in-src" : "in-dst";
+  const radice = quale === "sorgente" ? "Dischi collegati" : "Share del server";
+  let percorso = $(campo).value.trim().replace(/^\/+|\/+$/g, "");
+  $("sf-titolo").textContent = quale === "sorgente" ? "Scegli la cartella di partenza" : "Scegli la cartella di arrivo";
+  $("velo-sf").classList.add("aperto");
+  async function vai(p) {
+    let r;
+    try { r = await api(`/api/sfoglia?quale=${quale}&percorso=${encodeURIComponent(p)}`); }
+    catch (e) { r = { percorso: "", esiste: true, cartelle: [] }; }
+    if (!r.esiste && p) { const su = p.split("/").slice(0, -1).join("/"); return vai(su); }
+    percorso = r.percorso;
+    const parti = percorso ? percorso.split("/") : [];
+    $("sf-briciole").innerHTML = [`<a data-p="">${radice}</a>`].concat(parti.map((x, i) => `<a data-p="${esc(parti.slice(0, i + 1).join("/"))}">${esc(x)}</a>`)).join(" / ");
+    $("sf-lista").innerHTML = r.cartelle.length ? r.cartelle.map((c) => `<div class="sf-voce" data-p="${esc(percorso ? percorso + "/" + c : c)}">📁 ${esc(c)}</div>`).join("") : '<div class="piccolo" style="padding:10px">Nessuna sottocartella.</div>';
+    for (const a of document.querySelectorAll("#sf-briciole a, .sf-voce")) a.onclick = () => vai(a.dataset.p);
+    $("sf-si").disabled = !percorso;
+    $("sf-scelta").textContent = percorso ? percorso : "(scegli almeno una cartella)";
+  }
+  await vai(percorso);
+  $("sf-no").onclick = () => $("velo-sf").classList.remove("aperto");
+  $("sf-si").onclick = () => {
+    $(campo).value = percorso;
+    S.form[quale] = percorso;
+    $(campo).dispatchEvent(new Event("input"));
+    $("velo-sf").classList.remove("aperto");
+  };
+}
+
+// ---------- 2/4. lavoro ----------
+function disegnaLavoro(st) {
+  const s = st.stato;
+  const analisi = s.fase === "analisi";
+  $("lav-titolo").textContent = analisi ? `Sto analizzando ${st.sorgente}` : `Sto copiando ${st.sorgente} → ${st.destinazione}`;
+  $("lav-lead").innerHTML = analisi
+    ? "Leggo l'elenco delle sessioni dell'SSD, apro gli archivi per vedere cosa contengono e li confronto con il server. Solo lettura: non scrivo niente."
+    : "Ogni file si scrive con un nome temporaneo, si rilegge dal disco e si confronta con l'originale: solo se è identico prende il suo nome definitivo. Se salta la corrente o si scollega l'SSD, quello che è già a posto resta a posto e alla ripresa si continua da lì.";
+  const p = s.totale ? Math.min(100, (100 * s.fatti) / s.totale) : 0;
+  $("lav-perc").textContent = (p < 10 ? p.toFixed(1) : Math.floor(p)) + "%";
+  $("lav-barra").style.width = p + "%";
+  $("lav-byte").textContent = s.totale ? `${byte(Math.min(s.fatti, s.totale))} di ${byte(s.totale)}` : "";
+  $("lav-vel").textContent = s.velocita ? byte(s.velocita) + "/s" : "—";
+  $("lav-trasc").textContent = durata(s.trascorso);
+  $("lav-eta").textContent = s.eta != null && s.fatti > 0 ? durata(s.eta) : "calcolo…";
+  $("lav-corrente").textContent = s.corrente || "";
+  $("lav-sotto").textContent = s.sotto || "";
+  $("btn-interrompi").disabled = !st.occupato || S.annullato;
+}
+$("btn-interrompi").onclick = async () => {
+  const copia = S.fase === "copia";
+  const ok = await chiedi("Interrompere?", copia
+    ? "<p>Mi fermo alla fine del file in corso. Tutto quello che è già stato copiato e verificato resta al suo posto. Per riprendere basta una nuova analisi: la sessione a metà risulta «da completare» e copio solo quello che manca.</p>"
+    : "<p>Mi fermo subito. L'analisi non ha scritto niente.</p>", "Interrompi");
+  if (ok) { S.annullato = true; await api("/api/interrompi", {}); }
+};
+
+// ---------- 3. riepilogo ----------
+function velocita() { return S.analisi.velocita; }
+function stimaSecondi(els) {
+  const v = velocita(); let t = 0;
+  for (const e of els) {
+    const scr = e.byte_da_scrivere || 0;
+    const lett = e.forma === "archivio" ? e.dim_sorgente : scr;
+    t += Math.max(lett / v.lettura_archivi, scr / v.scrittura) + scr / v.verifica;
+  }
+  return t;
+}
+function selezionate() { return S.analisi.elementi.filter((e) => S.scelte[e.rel]); }
+function cosaCambia(e) {
+  const p = [];
+  if (e.stato === "nuova") return `${num(e.n_file)} file`;
+  if (e.n_nuovi) p.push(`${num(e.n_nuovi)} nuovi`);
+  if (e.n_cambiati) p.push(`${num(e.n_cambiati)} cambiati`);
+  if (e.n_recenti_server) p.push(`<span style="color:var(--errore)">${num(e.n_recenti_server)} più recenti sul server</span>`);
+  if (e.n_solo_server) p.push(`${num(e.n_solo_server)} solo sul server`);
+  if (e.uguali_contenuto) p.push(`${num(e.uguali_contenuto)} uguali ma con data diversa`);
+  if (!p.length) p.push(`${num(e.uguali)} file uguali`);
+  return p.join(" · ");
+}
+function disegnaRiepilogo() {
+  const a = S.analisi, c = a.conteggi;
+  const tot = a.elementi.length;
+  $("riep-lead").innerHTML = `Ho confrontato le ${tot} voci di <code>${esc(a.sorgente)}</code> (SSD) con <code>${esc(a.destinazione)}</code> sul server. Controlla che torni tutto anche per te: puoi aprire ogni sessione per vedere i file, e togliere o aggiungere la spunta. Niente parte finché non premi <b>Avvia la copia</b>.`;
+  const by = (k) => a.elementi.filter((e) => e.stato === k);
+  const somma = (els, f) => els.reduce((x, e) => x + (e[f] || 0), 0);
+  $("riep-numeri").innerHTML = ORDINE.filter((k) => c[k]).map((k) => {
+    const els = by(k);
+    const sub = k === "nuova" ? byte(somma(els, "byte_espansi")) : k === "aggiornata" || k === "da_completare" ? byte(somma(els, "byte_da_scrivere")) + " da scrivere" : k === "identica" ? byte(somma(els, "byte_espansi")) : "";
+    return `<div class="numero"><div class="v">${c[k]}</div><div class="e"><span class="badge ${STATI[k].b}">${STATI[k].t}</span></div><div class="s piccolo">${sub}</div></div>`;
+  }).join("");
+  let html = "";
+  for (const k of ORDINE) {
+    const els = by(k);
+    if (!els.length) continue;
+    const st = STATI[k];
+    html += `<details class="gruppo" ${k !== "identica" ? "open" : ""}><summary><span class="badge ${st.b}">${els.length}</span> ${st.t}</summary>
+      <div class="spiega">${st.e}</div><div class="tab"><table>
+      <thead><tr><th style="width:34px"></th><th>Sessione</th><th>Forma sull'SSD</th><th>Cosa cambia</th><th style="text-align:right">Da scrivere</th></tr></thead><tbody>`;
+    for (const e of els) {
+      const id = btoa(unescape(encodeURIComponent(e.rel))).replace(/[^a-z0-9]/gi, "");
+      const forma = e.forma === "archivio" ? `archivio ${byte(e.dim_sorgente)} → ${byte(e.byte_espansi)}` : e.forma === "cartella" ? `cartella ${byte(e.byte_espansi)}` : esc(e.forma);
+      html += `<tr class="riga" data-rel="${esc(e.rel)}" data-id="${id}">
+        <td>${e.selezionabile ? `<input type="checkbox" class="sel" data-rel="${esc(e.rel)}" ${S.scelte[e.rel] ? "checked" : ""}>` : ""}</td>
+        <td class="nome">${esc(e.rel)}${e.dest && e.dest !== e.rel ? `<div class="piccolo">→ ${esc(e.dest)}</div>` : ""}
+          ${e.avvisi.map((x) => `<div class="piccolo" style="color:var(--avviso)">⚠︎ ${esc(x)}</div>`).join("")}</td>
+        <td class="piccolo">${forma}</td>
+        <td>${cosaCambia(e)}</td>
+        <td class="num">${e.byte_da_scrivere ? byte(e.byte_da_scrivere) : "—"}</td></tr>
+        <tr class="dettaglio nascosto" id="d-${id}"><td></td><td colspan="4"></td></tr>`;
+    }
+    html += "</tbody></table></div></details>";
+  }
+  $("riep-gruppi").innerHTML = html;
+  for (const cb of document.querySelectorAll("input.sel")) {
+    cb.onclick = (ev) => ev.stopPropagation();
+    cb.onchange = () => { S.scelte[cb.dataset.rel] = cb.checked; aggiornaFondo(); };
+  }
+  for (const tr of document.querySelectorAll("tr.riga")) tr.onclick = () => apriDettaglio(tr);
+  aggiornaFondo();
+}
+async function apriDettaglio(tr) {
+  const det = $("d-" + tr.dataset.id);
+  if (!det.classList.contains("nascosto")) { det.classList.add("nascosto"); return; }
+  const e = S.analisi.elementi.find((x) => x.rel === tr.dataset.rel);
+  det.classList.remove("nascosto");
+  const cella = det.children[1];
+  cella.innerHTML = '<span class="piccolo">carico l\'elenco…</span>';
+  const l = await api("/api/voce?rel=" + encodeURIComponent(e.rel));
+  const blocco = (tit, arr) => arr.length ? `<div class="piccolo"><b>${tit}</b> (${num(arr.length)})</div><div class="elenco">${arr.map(esc).join("\n")}</div>` : "";
+  let h = `<div class="piccolo" style="margin-bottom:8px">Sull'SSD: <code>${esc(S.analisi.sorgente)}/${esc(e.rel)}</code> → sul server: <code>${esc(S.analisi.destinazione)}/${esc(e.dest)}</code></div>`;
+  h += blocco(e.stato === "nuova" ? "File da copiare" : "File nuovi (da copiare)", l.nuovi);
+  h += blocco("File cambiati (la versione dell'SSD sostituisce quella del server)", l.cambiati);
+  h += blocco("File più recenti sul server (conflitto)", l.recenti_server);
+  if (l.solo_server.length) {
+    h += blocco("File che ci sono solo sul server (restano, salvo tua scelta)", l.solo_server);
+    if (["aggiornata", "conflitto"].includes(e.stato))
+      h += `<label class="spunta" style="color:var(--errore)"><input type="checkbox" class="elim" ${S.elimina[e.rel] ? "checked" : ""}> dopo la copia verificata, elimina dal server questi ${num(l.solo_server.length)} file</label>`;
+  }
+  if (e.simili.length) h += `<div class="piccolo">Sessioni con la stessa data sul server: ${e.simili.map(esc).join(", ")}</div>`;
+  if (!l.nuovi.length && !l.cambiati.length && !l.recenti_server.length && !l.solo_server.length) h += '<div class="piccolo">Nessuna differenza.</div>';
+  cella.innerHTML = h;
+  const el = cella.querySelector("input.elim");
+  if (el) el.onchange = () => { S.elimina[e.rel] = el.checked; aggiornaFondo(); };
+}
+function aggiornaFondo() {
+  const sel = selezionate();
+  const scr = sel.reduce((x, e) => x + (e.byte_da_scrivere || 0), 0);
+  const v = velocita();
+  const libero = S.analisi.libero_server;
+  const conf = sel.filter((e) => e.stato === "conflitto").length;
+  const elim = sel.filter((e) => S.elimina[e.rel]).length;
+  $("fondo-riass").innerHTML = sel.length
+    ? `<b>${sel.length === 1 ? "1 sessione" : sel.length + " sessioni"}</b>, ${byte(scr)} da scrivere · tempo stimato <b>~${durata(stimaSecondi(sel))}</b>${v.misurate ? "" : " (velocità ipotizzate)"} · spazio libero sul server ${byte(libero)} → ${byte(libero - scr)}`
+      + (conf ? ` · <span style="color:var(--errore)">${conf} in conflitto</span>` : "") + (elim ? ` · <span style="color:var(--errore)">eliminazioni in ${elim}</span>` : "")
+    : "Nessuna sessione selezionata.";
+  $("btn-copia").disabled = !sel.length || scr > libero;
+  const n = S.analisi.elementi.filter((e) => e.stato === "nuova"), ag = S.analisi.elementi.filter((e) => e.stato === "aggiornata");
+  const id = S.analisi.elementi.filter((e) => e.stato === "identica");
+  const fr = [];
+  const nSel = sel.filter((e) => e.stato === "nuova"), aSel = sel.filter((e) => e.stato === "aggiornata");
+  if (nSel.length) fr.push(`copierò <b>${nSel.length === 1 ? "1 sessione nuova" : nSel.length + " sessioni nuove"}</b> (${byte(nSel.reduce((x, e) => x + e.byte_da_scrivere, 0))}${nSel.some((e) => e.forma === "archivio") ? `, di cui ${nSel.filter((e) => e.forma === "archivio").length} da scompattare` : ""})`);
+  const cSel = sel.filter((e) => e.stato === "da_completare");
+  if (cSel.length) fr.push(`completerò <b>${cSel.length === 1 ? "1 copia interrotta" : cSel.length + " copie interrotte"}</b> (${byte(cSel.reduce((x, e) => x + e.byte_da_scrivere, 0))} che mancano)`);
+  if (aSel.length) fr.push(`aggiornerò <b>${aSel.length === 1 ? "1 sessione" : aSel.length + " sessioni"}</b> (${num(aSel.reduce((x, e) => x + e.n_nuovi, 0))} file nuovi e ${num(aSel.reduce((x, e) => x + e.n_cambiati, 0))} cambiati, ${byte(aSel.reduce((x, e) => x + e.byte_da_scrivere, 0))})`);
+  if (conf) fr.push(`<span style="color:var(--errore)">sovrascriverò ${conf} sessioni in conflitto</span>`);
+  let testo = fr.length ? "Se premi <b>Avvia la copia</b>, " + fr.join(", ") + "." : "Al momento non ho niente da copiare.";
+  if (id.length) testo += id.length === 1 ? ` <b>1 sessione è identica</b> a quella del server: puoi cancellarla dall'SSD quando vuoi.` : ` <b>${id.length} sessioni sono identiche</b> a quelle del server: puoi cancellarle dall'SSD quando vuoi.`;
+  const fuori = S.analisi.elementi.filter((e) => ["conflitto", "zip_server", "errore"].includes(e.stato) && !S.scelte[e.rel]).length;
+  if (fuori) testo += fuori === 1 ? " 1 voce resta fuori finché non decidi tu (vedi sotto)." : ` ${fuori} voci restano fuori finché non decidi tu (vedi sotto).`;
+  $("riep-frase").innerHTML = `<div class="nota info">${testo}</div>`;
+}
+$("btn-rianalizza").onclick = async () => { await api("/api/ricomincia", {}); S.analisi = null; };
+$("btn-copia").onclick = async () => {
+  const sel = selezionate();
+  const scr = sel.reduce((x, e) => x + (e.byte_da_scrivere || 0), 0);
+  const conf = sel.filter((e) => e.stato === "conflitto");
+  const elim = sel.filter((e) => S.elimina[e.rel]);
+  const ok = await chiedi("Avvio la copia?", `<ul>
+    <li><b>${sel.length === 1 ? "1 sessione" : sel.length + " sessioni"}</b>, ${byte(scr)} da scrivere in <code>${esc(S.analisi.destinazione)}</code>, circa <b>${durata(stimaSecondi(sel))}</b>.</li>
+    <li>Ogni file viene riletto e verificato prima di prendere il nome definitivo.</li>
+    <li>L'SSD non viene modificato.</li>
+    ${conf.length ? `<li style="color:var(--errore)">${conf.length} sessioni in conflitto: la versione dell'SSD sovrascrive anche i file più recenti del server.</li>` : ""}
+    ${elim.length ? `<li style="color:var(--errore)">In ${elim.length} sessioni elimino dal server i file che non sono sull'SSD.</li>` : "<li>Non elimino niente dal server.</li>"}
+  </ul>`, "Avvia la copia");
+  if (!ok) return;
+  const scelte = {};
+  for (const e of sel) scelte[e.rel] = { elimina_solo_server: !!S.elimina[e.rel] };
+  try { await api("/api/copia", { scelte }); } catch (e) { alert(e.message); }
+};
+
+// ---------- 5. fine ----------
+async function disegnaFine() {
+  const r = S.risultato = await api("/api/risultato");
+  if (!r) return;
+  const ok = r.esiti.filter((x) => x.esito === "ok"), ko = r.esiti.filter((x) => x.esito !== "ok");
+  const interr = r.esiti.some((x) => x.esito === "interrotta");
+  $("fine-titolo").textContent = interr ? "Copia interrotta" : ko.length ? "Finito, con qualche problema" : "Fatto: tutto copiato e verificato";
+  $("fine-lead").innerHTML = `${ok.length} sessioni su ${r.esiti.length} copiate e verificate in ${durata(r.durata)}. ` +
+    (ko.length ? "Per le altre guarda qui sotto: i file già copiati e verificati restano al loro posto, il resto si riprende con una nuova analisi." : "Zero differenze tra l'SSD e il server.") +
+    (r.fermata === "ssd" ? `<div class="nota errore" style="margin-top:12px"><b>L'SSD ha smesso di rispondere</b> (scollegato o cavo mosso?). Ricollegalo, rimontalo da Unassigned Devices e premi <b>Nuova analisi</b>: riprendo da dove ero rimasto.</div>` : "") +
+    (r.fermata === "server" ? `<div class="nota errore" style="margin-top:12px"><b>La cartella di arrivo sul server ha smesso di rispondere</b> (array fermato?). Quando è di nuovo disponibile, premi <b>Nuova analisi</b>: riprendo da dove ero rimasto.</div>` : "");
+  const icona = { ok: '<span class="badge b-ok">copiata e verificata</span>', errore: '<span class="badge b-errore">errore</span>', interrotta: '<span class="badge b-avviso">interrotta</span>', "non eseguita": '<span class="badge b-neutro">non eseguita</span>' };
+  let h = `<div class="carta"><table><thead><tr><th>Sessione</th><th>Esito</th><th style="text-align:right">File</th><th style="text-align:right">Scritti</th><th style="text-align:right">Tempo</th></tr></thead><tbody>`;
+  for (const x of r.esiti) h += `<tr><td class="nome">${esc(x.rel)}${x.motivo ? `<div class="piccolo" style="color:var(--errore)">${esc(x.motivo)}</div>` : ""}</td>
+    <td>${icona[x.esito] || esc(x.esito)}${x.esito !== "ok" && x.file ? `<div class="piccolo">${num(x.file)} file già a posto (${byte(x.byte)})</div>` : ""}${x.eliminati ? `<div class="piccolo">${x.eliminati} file eliminati dal server</div>` : ""}</td>
+    <td class="num">${x.file != null ? num(x.file) : ""}</td><td class="num">${x.byte != null ? byte(x.byte) : ""}</td><td class="num">${x.secondi ? durata(x.secondi) : ""}</td></tr>`;
+  h += "</tbody></table></div>";
+  h += `<h2>Si possono cancellare dall'SSD (${r.cancellabili.length})</h2>
+    <p class="piccolo" style="margin-top:0">Sessioni identiche a quelle del server o appena copiate e verificate. Cancellale dal Mac, non da qui: questo strumento non scrive sull'SSD.</p>
+    <div class="elenco" id="canc">${r.cancellabili.map(esc).join("\n") || "—"}</div>
+    <button id="btn-copia-elenco">Copia l'elenco</button>`;
+  h += `<h2>Documenti</h2><p class="piccolo" style="margin-top:0">Il manifest contiene l'hash di ogni file scritto (formato <code>b2sum</code>): va salvato sul Mac in <code>manifest/</code>.</p>
+    <p><a href="/scarica/manifest/${encodeURIComponent(r.manifest)}">Scarica il manifest</a> · <a href="/scarica/log/${encodeURIComponent(r.cartella)}">Scarica il log completo</a></p>
+    <p style="margin-top:24px"><button class="primario" id="btn-nuova">Nuova analisi</button></p>`;
+  $("fine-corpo").innerHTML = h;
+  $("btn-copia-elenco").onclick = () => navigator.clipboard.writeText(r.cancellabili.join("\n"));
+  $("btn-nuova").onclick = async () => { await api("/api/ricomincia", {}); S.analisi = S.risultato = null; };
+}
+
+// ---------- ciclo ----------
+async function giro() {
+  let st;
+  try { st = await api("/api/stato?dal=" + S.ultimo); } catch (e) { setTimeout(giro, 3000); return; }
+  const s = st.stato;
+  if (s.log.length) { S.ultimo = s.log[s.log.length - 1].n; aggiungiLog(s.log); }
+  const cambio = s.fase !== S.fase;
+  S.fase = s.fase;
+  if (cambio) S.chiaveBenv = null;
+  mostraPassi(s.fase);
+  $("blocco-log").classList.toggle("nascosto", s.fase === "pronto" && !S.ultimo);
+  $("fondo").classList.toggle("nascosto", s.fase !== "riepilogo");
+  if (s.fase === "pronto") { vista("v-pronto"); disegnaBenvenuto(st); S.annullato = false; }
+  else if (s.fase === "analisi" || s.fase === "copia") { vista("v-lavoro"); disegnaLavoro(st); }
+  else if (s.fase === "riepilogo") {
+    vista("v-riepilogo");
+    if (cambio || !S.analisi) {
+      S.analisi = await api("/api/analisi");
+      S.scelte = {}; S.elimina = {};
+      for (const e of S.analisi.elementi) if (e.selezionata) S.scelte[e.rel] = true;
+      disegnaRiepilogo();
+    }
+  } else if (s.fase === "fine") { vista("v-fine"); if (cambio || !S.risultato) await disegnaFine(); S.annullato = false; }
+  setTimeout(giro, s.fase === "riepilogo" || s.fase === "fine" ? 2000 : 1000);
+}
+giro();
+</script>
+</body>
+</html>
