@@ -319,6 +319,7 @@ class Motore:
         self.risultato = None
         self._thread = None
         self.disco = None
+        self.rileggi = False  # analisi che ignora la cache degli archivi e li rilegge tutti
         self._parziale = {"file": 0, "byte": 0}
         self.riprendibili = {}  # file finale -> file temporaneo già verificato (archivi), per la ripresa
         self.ultimo_ripristino = None
@@ -508,7 +509,7 @@ class Motore:
             raise Annullato()
 
     # ---------- analisi ----------
-    def avvia_analisi(self, sorgente_rel, dest_rel):
+    def avvia_analisi(self, sorgente_rel, dest_rel, rileggi=False):
         if self.occupato():
             raise ErroreIngest("c'è già un lavoro in corso")
         if not self.server_ok():
@@ -527,6 +528,7 @@ class Motore:
             json.dump({"sorgente": sorgente_rel, "destinazione": dest_rel}, f, ensure_ascii=False)
         self.analisi = None
         self.risultato = None
+        self.rileggi = bool(rileggi)
         self._avvia(self._analizza, disco, radice)
 
     def _elementi_ssd(self, radice):
@@ -573,6 +575,9 @@ class Motore:
                     totale += 1 << 20
             self._inizia_fase("analisi", f"Analisi di {self.src_rel}", totale)
             s.log(f"Inizio l'analisi: {self.src_rel} ({len(voci)} voci) confrontato con {self.dst_rel} sul server. Solo lettura: non scrivo niente.")
+            if self.rileggi:
+                s.log("Rilettura completa: ignoro la cache e leggo ogni archivio per intero, controllando il checksum zstd. "
+                      "Così si scopre anche un archivio che si è rovinato sull'SSD senza cambiare data né dimensione.", "avviso")
             idx_server = self._indice_server()
             elementi = []
             for n, (anno, e) in enumerate(voci, 1):
@@ -614,6 +619,8 @@ class Motore:
         return hashlib.sha1(k.encode()).hexdigest()
 
     def _indice_in_cache(self, disco, e):
+        if self.rileggi:
+            return False
         return os.path.exists(os.path.join(self.dati, "indici", self._chiave_indice(disco, e) + ".json"))
 
     def _analizza_voce(self, disco, anno, e, rel, idx_server):
@@ -788,7 +795,7 @@ class Motore:
         chiave = self._chiave_indice(disco, e)
         pc = os.path.join(self.dati, "indici", chiave + ".json")
         anno = rel.rsplit("/", 1)[0] if "/" in rel else ""
-        if os.path.exists(pc):
+        if os.path.exists(pc) and not self.rileggi:
             with open(pc, encoding="utf-8") as f:
                 c = json.load(f)
             src = {k: (v[0], v[1], None) for k, v in c["file"].items()}
@@ -819,35 +826,40 @@ class Motore:
                 dst_cache[cima] = scansiona(dd)[0] if os.path.isdir(dd) else {}
             return dst_cache[cima]
 
-        with FlussoArchivio(e.path, s.avanza) as flusso:
-            tf = tarfile.open(fileobj=flusso, mode="r|")
-            for m in tf:
-                self._controlla()
-                parti = parti_sicure(m.name)
-                if not parti or any(da_escludere(p) for p in parti):
-                    continue
-                cime.add(parti[0])
-                if cima_tent is None:
-                    cima_tent = parti[0]
-                rel_m = "/".join(parti)
-                if m.isdir():
-                    cartelle.add(rel_m)
-                    continue
-                if not m.isfile():
-                    continue
-                file[rel_m] = (m.size, float(m.mtime))
-                if len(parti) > 1:
-                    d = dst_per(parti[0]).get("/".join(parti[1:]))
-                    if d and d[0] == m.size and abs(d[1] - m.mtime) > TOLLERANZA_DATA:
-                        h = hashlib.blake2b()
-                        fo = tf.extractfile(m)
-                        while True:
-                            b = fo.read(CHUNK)
-                            if not b:
-                                break
-                            h.update(b)
-                        hashes[rel_m] = h.hexdigest()
-            flusso.svuota()
+        try:
+            with FlussoArchivio(e.path, s.avanza) as flusso:
+                tf = tarfile.open(fileobj=flusso, mode="r|")
+                for m in tf:
+                    self._controlla()
+                    parti = parti_sicure(m.name)
+                    if not parti or any(da_escludere(p) for p in parti):
+                        continue
+                    cime.add(parti[0])
+                    if cima_tent is None:
+                        cima_tent = parti[0]
+                    rel_m = "/".join(parti)
+                    if m.isdir():
+                        cartelle.add(rel_m)
+                        continue
+                    if not m.isfile():
+                        continue
+                    file[rel_m] = (m.size, float(m.mtime))
+                    if len(parti) > 1:
+                        d = dst_per(parti[0]).get("/".join(parti[1:]))
+                        if d and d[0] == m.size and abs(d[1] - m.mtime) > TOLLERANZA_DATA:
+                            h = hashlib.blake2b()
+                            fo = tf.extractfile(m)
+                            while True:
+                                b = fo.read(CHUNK)
+                                if not b:
+                                    break
+                                h.update(b)
+                            hashes[rel_m] = h.hexdigest()
+                flusso.svuota()
+        except (ErroreIngest, tarfile.TarError):  # archivio rovinato (non: SSD scollegato o interruzione)
+            if os.path.exists(pc):
+                os.unlink(pc)  # l'indice vecchio non vale più: alla prossima analisi l'archivio si rilegge
+            raise
         un_cima = len(cime) == 1 and all("/" in k for k in file)
         cima = cima_tent if un_cima else None
         if cima:

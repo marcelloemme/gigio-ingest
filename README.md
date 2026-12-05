@@ -19,6 +19,7 @@ Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture 
 ## Come protegge i dati
 - **L'SSD si legge soltanto:** è montato in sola lettura nel container e il programma non lo apre mai in scrittura.
 - **Gli archivi `.tzst` si scompattano al volo** dall'SSD, senza copia intermedia. Il checksum zstd di tutto l'archivio viene sempre controllato.
+- **Cache degli archivi:** l'elenco dei file di ogni archivio letto si conserva in `/data/indici`. Finché nome del disco, percorso, dimensione e data non cambiano, l'archivio non si rilegge: un progetto rimasto uguale risulta "identico" in pochi secondi anche dopo mesi. Con **"Rileggi tutti gli archivi"** l'analisi ignora la cache e ricontrolla il checksum di ogni archivio: serve a scoprire un archivio rovinato sull'SSD senza che data e dimensione siano cambiate. Un archivio trovato rovinato esce dalla cache.
 - **Ogni file:**
   1. si scrive con un nome temporaneo nascosto, calcolando l'hash BLAKE2b;
   2. si sincronizza sul disco, si rilegge e si confronta;

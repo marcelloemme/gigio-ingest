@@ -329,6 +329,8 @@ function disegnaBenvenuto(st) {
         <div class="etichetta">Arrivo <span class="piccolo">— una cartella del server</span></div>
         <div class="riga-campo"><span class="prefisso">server /</span><input id="in-dst" value="${esc(S.form.destinazione)}" placeholder="es. documenti/1_wip" spellcheck="false"><button data-sfoglia="destinazione">Scegli…</button></div>
       </div>
+      <label class="spunta" style="margin-top:16px"><input type="checkbox" id="in-rileggi" ${S.form.rileggi ? "checked" : ""}> Rileggi tutti gli archivi, anche quelli già letti</label>
+      <div class="piccolo" style="margin-left:24px">Ignora la cache e controlla il checksum di ogni .tzst dell'SSD: scopre un archivio che si è rovinato senza cambiare data né dimensione. Utile una volta l'anno, o prima di fidarsi dell'SSD come copia d'emergenza. Ci vuole circa un'ora per ogni TB.</div>
       <div style="display:flex; align-items:center; gap:16px; margin-top:20px; flex-wrap:wrap">
         <button class="primario" id="btn-analizza">Analizza</button>
         <span class="piccolo">Dentro la partenza, le cartelle con il nome di un anno (2024, 2025…) vengono aperte: ogni voce al loro interno è una sessione. Le altre voci sono sessioni a sé. Sul server ritrovi gli stessi percorsi.</span>
@@ -342,12 +344,13 @@ function disegnaBenvenuto(st) {
   };
   $("in-src").oninput = () => { S.form.sorgente = $("in-src").value.trim(); aggiornaAvviso(); };
   $("in-dst").oninput = () => { S.form.destinazione = $("in-dst").value.trim(); };
+  $("in-rileggi").onchange = () => { S.form.rileggi = $("in-rileggi").checked; };
   for (const c of document.querySelectorAll("[data-src]")) c.onclick = () => { $("in-src").value = S.form.sorgente = c.dataset.src; aggiornaAvviso(); };
   for (const b of document.querySelectorAll("[data-sfoglia]")) b.onclick = () => sfoglia(b.dataset.sfoglia);
   aggiornaAvviso();
   $("btn-analizza").onclick = async () => {
     const b = $("btn-analizza"); b.disabled = true;
-    try { await api("/api/analizza", { sorgente: S.form.sorgente, destinazione: S.form.destinazione }); }
+    try { await api("/api/analizza", { sorgente: S.form.sorgente, destinazione: S.form.destinazione, rileggi: !!S.form.rileggi }); S.form.rileggi = false; }
     catch (e) { alert(e.message); b.disabled = false; }
   };
 }

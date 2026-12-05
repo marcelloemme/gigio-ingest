@@ -118,7 +118,7 @@ class Gestore(BaseHTTPRequestHandler):
         m = MOTORE
         try:
             if self.path == "/api/analizza":
-                m.avvia_analisi(corpo["sorgente"], corpo["destinazione"])
+                m.avvia_analisi(corpo["sorgente"], corpo["destinazione"], bool(corpo.get("rileggi")))
             elif self.path == "/api/copia":
                 m.avvia_copia(corpo["scelte"])
             elif self.path == "/api/interrompi":
