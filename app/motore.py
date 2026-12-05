@@ -10,6 +10,7 @@ Regole:
 """
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import tarfile
@@ -31,6 +32,11 @@ ESCLUSI = {
     "$RECYCLE.BIN", "System Volume Information", ".gigio-ingest-incompleta",
 }
 RALLENTA = float(os.environ.get("RALLENTA", "0"))  # solo per le prove: pausa (s) ogni 4 MB
+# Voci lavorate in parallelo. Un archivio zstd si decomprime su un solo core (~100 MB/s su CPU vecchie):
+# più archivi insieme usano più core, finché non si arriva al limite della USB o dei dischi.
+PARALLELI_ANALISI = max(1, int(os.environ.get("PARALLELI_ANALISI", "3")))
+PARALLELI_COPIA = max(1, int(os.environ.get("PARALLELI_COPIA", "2")))
+RAPPORTO_ARCHIVI = 1.6  # espanso / compresso, per le stime finché non c'è una misura vera
 SUFF_TMP = ".gigio-ingest-tmp"
 MARCATORE = ".gigio-ingest-incompleta"  # nella cartella di una sessione mentre la copia non è finita
 SUFF_OLD = ".gigio-ingest-old"
@@ -139,14 +145,72 @@ class Giornale:
 
     def __init__(self, percorso):
         self.f = open(percorso, "a", encoding="utf-8")
+        self.lock = threading.Lock()  # più sessioni si copiano insieme
 
     def scrivi(self, **rec):
-        self.f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        self.f.flush()
-        os.fsync(self.f.fileno())
+        riga = json.dumps(rec, ensure_ascii=False) + "\n"
+        with self.lock:
+            self.f.write(riga)
+            self.f.flush()
+            os.fsync(self.f.fileno())
 
     def chiudi(self):
         self.f.close()
+
+
+class CacheHash:
+    """Hash già calcolati, per percorso + dimensione + data: un file che non è cambiato non si rilegge.
+    File di testo in sola aggiunta (niente database: su /mnt/user, che è FUSE, SQLite dà problemi)."""
+
+    def __init__(self, percorso):
+        self.percorso = percorso
+        self.lock = threading.Lock()
+        self.d = {}
+        righe = 0
+        if os.path.exists(percorso):
+            with open(percorso, encoding="utf-8") as f:
+                for riga in f:
+                    try:
+                        k, h = json.loads(riga)
+                    except ValueError:
+                        continue  # riga troncata da un'interruzione
+                    self.d[k] = h
+                    righe += 1
+        if righe > 2 * len(self.d) + 1000:  # troppe righe ripetute: si riscrive compatto
+            with open(percorso + ".tmp", "w", encoding="utf-8") as f:
+                for k, h in self.d.items():
+                    f.write(json.dumps([k, h], ensure_ascii=False) + "\n")
+            os.replace(percorso + ".tmp", percorso)
+        self.f = open(percorso, "a", encoding="utf-8")
+
+    @staticmethod
+    def chiave(percorso, dim, mtime):
+        return f"{nfc(percorso)}|{dim}|{mtime:.6f}"
+
+    def get(self, k):
+        with self.lock:
+            return self.d.get(k)
+
+    def metti(self, k, h):
+        with self.lock:
+            if self.d.get(k) == h:
+                return
+            self.d[k] = h
+            self.f.write(json.dumps([k, h], ensure_ascii=False) + "\n")
+            self.f.flush()
+
+
+def sbircia_archivio(percorso):
+    """Legge solo l'inizio di un archivio: il nome della cartella principale, o None se il primo
+    file sta fuori da una cartella. Bastano pochi KB: non serve decomprimere tutto."""
+    with FlussoArchivio(percorso, lambda n: None) as flusso:
+        tf = tarfile.open(fileobj=flusso, mode="r|")
+        for m in tf:
+            parti = parti_sicure(m.name)
+            if not parti or any(da_escludere(p) for p in parti):
+                continue
+            return parti[0] if (len(parti) >= 2 or m.isdir()) else None
+    return None
 
 
 def parti_sicure(nome):
@@ -320,7 +384,13 @@ class Motore:
         self._thread = None
         self.disco = None
         self.rileggi = False  # analisi che ignora la cache degli archivi e li rilegge tutti
-        self._parziale = {"file": 0, "byte": 0}
+        self.cache_hash = CacheHash(os.path.join(dati, "hash.jsonl"))
+        self._attivi = []  # voci in lavorazione in questo momento (analisi e copia lavorano in parallelo)
+        self._fatte = 0
+        self._lock_cartelle = threading.Lock()
+        self._lock_manifest = threading.Lock()
+        self._fermata = None
+        self._scansioni = {}
         self.riprendibili = {}  # file finale -> file temporaneo già verificato (archivi), per la ripresa
         self.ultimo_ripristino = None
         try:
@@ -508,6 +578,32 @@ class Motore:
         if self.stato.annulla:
             raise Annullato()
 
+    def _mostra(self, rel, attiva, n_tot, parola):
+        """Riga "in corso" della pagina: le voci aperte in questo momento."""
+        s = self.stato
+        with s.lock:
+            if attiva:
+                self._attivi.append(rel)
+            else:
+                if rel in self._attivi:
+                    self._attivi.remove(rel)
+                self._fatte += 1
+            s.corrente = "  ·  ".join(self._attivi)
+            insieme = f", {len(self._attivi)} insieme" if len(self._attivi) > 1 else ""
+            s.sotto = f"{self._fatte} di {n_tot} {parola} finite{insieme}"
+
+    def _hash(self, percorso, dim, mtime, avanza):
+        """Hash di un file, dalla cache se il file non è cambiato (salvo «Rileggi tutto»)."""
+        k = CacheHash.chiave(percorso, dim, mtime)
+        if not self.rileggi:
+            h = self.cache_hash.get(k)
+            if h:
+                avanza(dim)
+                return h
+        h = hash_file(percorso, avanza, lambda: self.stato.annulla)
+        self.cache_hash.metti(k, h)
+        return h
+
     # ---------- analisi ----------
     def avvia_analisi(self, sorgente_rel, dest_rel, rileggi=False):
         if self.occupato():
@@ -565,37 +661,70 @@ class Motore:
         cartella = self._apri_log("analisi")
         try:
             voci = self._elementi_ssd(radice)
-            # Totale da leggere: archivi senza indice in cache + numero di cartelle (peso 1 MB l'una)
-            totale = 0
-            for _, e in voci:
-                if e.is_file() and RE_ARCHIVIO.search(e.name):
-                    if not self._indice_in_cache(disco, e):
-                        totale += e.stat().st_size
-                else:
-                    totale += 1 << 20
-            self._inizia_fase("analisi", f"Analisi di {self.src_rel}", totale)
+            self._inizia_fase("analisi", f"Analisi di {self.src_rel}", 0)
             s.log(f"Inizio l'analisi: {self.src_rel} ({len(voci)} voci) confrontato con {self.dst_rel} sul server. Solo lettura: non scrivo niente.")
             if self.rileggi:
-                s.log("Rilettura completa: ignoro la cache e leggo ogni archivio per intero, controllando il checksum zstd. "
-                      "Così si scopre anche un archivio che si è rovinato sull'SSD senza cambiare data né dimensione.", "avviso")
-            idx_server = self._indice_server()
-            elementi = []
-            for n, (anno, e) in enumerate(voci, 1):
+                s.log("Rilettura completa: ignoro la cache e rileggo per intero ogni archivio che c'è anche sul server, "
+                      "controllando il checksum zstd, e ricalcolo gli hash dei file. Così si scopre anche un archivio "
+                      "che si è rovinato sull'SSD senza cambiare data né dimensione.", "avviso")
+            # 1. giro veloce: per ogni voce, c'è già sul server? Solo le coincidenze vanno lette e confrontate.
+            with s.lock:
+                s.corrente, s.sotto = "Guardo quali voci ci sono già sul server…", ""
+            self._scansioni = {}
+            piani, totale = [], 0
+            for anno, e in voci:
                 self._controlla()
                 rel = f"{anno}/{nfc(e.name)}" if anno else nfc(e.name)
-                with s.lock:
-                    s.corrente = rel
-                    s.sotto = f"voce {n} di {len(voci)}"
+                peso, info = self._prepara_voce(disco, anno, e, rel)
+                piani.append((anno, e, rel, peso, info))
+                totale += peso
+            nuove = sum(1 for p in piani if p[4].get("rimandata"))
+            if nuove:
+                s.log(f"{nuove} archivi non hanno ancora una cartella sul server: sono sessioni nuove, non serve confrontarle. "
+                      "Non li leggo adesso: li leggo una volta sola durante la copia, che controlla anche il loro checksum.")
+            with s.lock:
+                s.totale = totale
+            idx_server = self._indice_server()
+            # 2. lettura e confronto, più voci insieme
+            self._attivi, self._fatte = [], 0
+
+            def lavora(k):
+                anno, e, rel, peso, info = piani[k]
+                self._controlla()
+                consumato = [0]
+
+                def avanza(n):
+                    consumato[0] += n
+                    s.avanza(n)
+
+                self._mostra(rel, True, len(piani), "voci")
                 try:
-                    el = self._analizza_voce(disco, anno, e, rel, idx_server)
+                    el = self._analizza_voce(disco, anno, e, rel, idx_server, info, avanza)
                 except Annullato:
                     raise
                 except Exception as ex:  # una voce rotta non ferma le altre
-                    el = {"id": len(elementi), "rel": rel, "forma": "?", "stato": "errore",
-                          "avvisi": [f"errore durante l'analisi: {ex}"]}
+                    el = {"rel": rel, "forma": "?", "stato": "errore", "avvisi": [f"errore durante l'analisi: {ex}"]}
                     s.log(f"{rel}: ERRORE {ex}", "errore")
-                el["id"] = len(elementi)
-                elementi.append(el)
+                finally:
+                    self._mostra(rel, False, len(piani), "voci")
+                if peso > consumato[0]:
+                    s.avanza(peso - consumato[0])  # la barra conta il lavoro previsto, anche quello che non è servito
+                return el
+
+            elementi = []
+            with ThreadPoolExecutor(PARALLELI_ANALISI) as ex:
+                futuri = [ex.submit(lavora, k) for k in range(len(piani))]
+                try:
+                    for f in futuri:
+                        el = f.result()
+                        el["id"] = len(elementi)
+                        elementi.append(el)
+                except Annullato:
+                    s.annulla = True
+                    for f in futuri:
+                        f.cancel()
+                    raise
+            self._scansioni = {}
             self._controlla_destinazioni(elementi)
             self.analisi = self._riepilogo(disco, elementi)
             with open(os.path.join(cartella, "analisi.json"), "w", encoding="utf-8") as f:
@@ -618,28 +747,60 @@ class Motore:
         k = f"{disco}|{nfc(e.path)}|{st.st_size}|{st.st_mtime_ns}"
         return hashlib.sha1(k.encode()).hexdigest()
 
-    def _indice_in_cache(self, disco, e):
-        if self.rileggi:
-            return False
-        return os.path.exists(os.path.join(self.dati, "indici", self._chiave_indice(disco, e) + ".json"))
+    def _prepara_voce(self, disco, anno, e, rel):
+        """Giro veloce prima dell'analisi: quanto lavoro serve per questa voce (peso, in byte da leggere)
+        e se è un archivio nuovo che non serve leggere adesso."""
+        MB = 1 << 20
+        try:
+            if e.is_dir():
+                if not os.path.isdir(os.path.join(self.dst_dir, rel)):
+                    return MB, {}
+                sc = self._scansioni[e.path] = scansiona(e.path)
+                # sul server c'è: nel caso peggiore si legge tutto da tutte e due le parti
+                return MB + 2 * sum(v[0] for v in sc[0].values()), {}
+            if e.is_file() and RE_ARCHIVIO.search(e.name):
+                chiave = self._chiave_indice(disco, e)
+                if not self.rileggi and os.path.exists(os.path.join(self.dati, "indici", chiave + ".json")):
+                    return MB, {}
+                if os.path.exists(os.path.join(self.dati, "indici", chiave + ".leggi")):
+                    return e.stat().st_size, {}  # la copia non è riuscita (rovinato, più cartelle): va letto per intero
+                cima = sbircia_archivio(e.path)
+                if cima:
+                    dest = f"{anno}/{cima}" if anno else cima
+                    if not os.path.isdir(os.path.join(self.dst_dir, dest)):
+                        return MB, {"rimandata": True, "cima": cima, "chiave": chiave}
+                return e.stat().st_size, {}
+        except Annullato:
+            raise
+        except Exception as ex:
+            return MB, {"errore": str(ex)}
+        return MB, {}
 
-    def _analizza_voce(self, disco, anno, e, rel, idx_server):
+    def _analizza_voce(self, disco, anno, e, rel, idx_server, info, avanza):
         s = self.stato
         nome = nfc(e.name)
         el = {"rel": rel, "avvisi": [], "simili": []}
         interno = {"percorso": e.path}
+        if info.get("errore"):
+            raise ErroreIngest(info["errore"])
         if e.is_dir():
             el["forma"] = "cartella"
-            src, src_dirs, residui_src, doppi = scansiona(e.path)
+            src, src_dirs, residui_src, doppi = self._scansioni.get(e.path) or scansiona(e.path)
             if doppi:
                 el["avvisi"].append(f"{len(doppi)} nomi uguali dopo la normalizzazione degli accenti: {doppi[:3]}")
             dest = rel
             el["dim_sorgente"] = sum(v[0] for v in src.values())
-            s.avanza(1 << 20)
         elif e.is_file() and RE_ARCHIVIO.search(e.name):
             el["forma"] = "archivio"
             el["dim_sorgente"] = e.stat().st_size
-            src, src_dirs, cima, interno["hash_src"] = self._leggi_indice(disco, e, rel)
+            cima = info.get("cima")
+            if info.get("rimandata") and not os.path.isdir(os.path.join(self.dst_dir, f"{anno}/{cima}" if anno else cima)):
+                # sessione nuova: il contenuto si legge (una volta sola) durante la copia
+                src, src_dirs, interno["hash_src"] = {}, set(), {}
+                el["lettura_rimandata"] = True
+                interno["chiave_indice"] = info["chiave"]
+            else:
+                src, src_dirs, cima, interno["hash_src"] = self._leggi_indice(disco, e, rel, avanza)
             if cima:
                 dest = f"{anno}/{cima}" if anno else cima
                 stelo = RE_ARCHIVIO.sub("", nome)
@@ -653,7 +814,6 @@ class Motore:
         elif e.is_file() and RE_ALTRI_ARCHIVI.search(e.name):
             el.update(forma="altro archivio", stato="errore", dim_sorgente=e.stat().st_size)
             el["avvisi"].append("formato di archivio non gestito (solo .tzst / .tar.zst): copialo a mano o comprimilo in .tzst")
-            s.avanza(1 << 20)
             return el
         elif e.is_file():
             # file sciolto in 1_wip/<anno>/: si copia così com'è
@@ -663,7 +823,6 @@ class Motore:
             src_dirs = set()
             dest = anno
             el["dim_sorgente"] = st.st_size
-            s.avanza(1 << 20)
         else:
             el.update(forma="?", stato="errore")
             el["avvisi"].append("tipo di voce non riconosciuto (link?)")
@@ -714,7 +873,7 @@ class Motore:
 
         # Confronto
         hash_src = interno.get("hash_src", {})
-        conf = self._confronta(src, dst, hash_src, el, interno)
+        conf = self._confronta(src, dst, hash_src, el, interno, avanza)
         el.update(conf)
         if not esiste and zip_server:
             el["stato"] = "zip_server"
@@ -732,6 +891,12 @@ class Motore:
         else:
             el["stato"] = "identica"
         el["byte_da_scrivere"] = sum(src[r][0] for r in el["nuovi"] + el["cambiati"])
+        if el.get("lettura_rimandata"):
+            # contenuto ancora da leggere: dimensione stimata dal rapporto di compressione degli archivi già copiati
+            el["stimato"] = True
+            el["byte_espansi"] = el["byte_da_scrivere"] = int(el["dim_sorgente"] * self._velocita_note().get("rapporto_archivi", RAPPORTO_ARCHIVI))
+            if el["stato"] == "nuova":
+                el["avvisi"].append("sessione nuova: il contenuto lo leggo durante la copia (numero di file e dimensione sono stimati)")
         # versione dell'SSD forse alleggerita: file più piccoli che sul server, o file che sull'SSD non ci sono
         el["piu_piccoli"] = [r for r in el["cambiati"] if src[r][0] < dst[r][0]]
         if el["stato"] in ("aggiornata", "da_completare") and (el["piu_piccoli"] or el["solo_server"]):
@@ -761,33 +926,51 @@ class Motore:
                 extra.append(f"{el['uguali_contenuto']} uguali nel contenuto ma con data diversa")
         return f"{el['rel']} ({el['forma']}, {el['n_file']} file, {mb(el['byte_espansi'])}): {f}" + (f" — {', '.join(extra)}" if extra else "")
 
-    def _confronta(self, src, dst, hash_src, el, interno):
-        nuovi, cambiati, recenti, uguali, uguali_cont = [], [], [], 0, 0
+    def _confronta(self, src, dst, hash_src, el, interno, avanza):
+        nuovi, cambiati, recenti, uguali, uguali_cont, dubbi = [], [], [], 0, 0, []
         for r, (dim, mt, _) in sorted(src.items()):
             d = dst.get(r)
             if d is None:
                 nuovi.append(r)
-                continue
-            if d[0] == dim and abs(d[1] - mt) <= TOLLERANZA_DATA:
+            elif d[0] == dim and abs(d[1] - mt) <= TOLLERANZA_DATA:
                 uguali += 1
-                continue
-            if d[0] == dim:
-                # stessa dimensione, data diversa: decide il contenuto
-                hs = hash_src.get(r)
-                if hs is None and el["forma"] in ("cartella", "file"):
-                    hs = hash_file(src[r][2])
-                if hs is not None and hs == hash_file(d[2]):
-                    uguali_cont += 1
-                    continue
-            if d[1] > mt + TOLLERANZA_DATA:
+            elif d[0] == dim:
+                dubbi.append(r)  # stessa dimensione, data diversa: decide il contenuto
+            elif d[1] > mt + TOLLERANZA_DATA:
                 recenti.append(r)
             else:
                 cambiati.append(r)
+        if dubbi:
+            hs = {r: hash_src[r] for r in dubbi if r in hash_src}
+            lato_ssd = [r for r in dubbi if r not in hs] if el["forma"] in ("cartella", "file") else []
+            lato_server = [r for r in dubbi if r in hs or r in lato_ssd]
+            hd = {}
+
+            def calcola(lista, mappa, out):
+                for r in lista:
+                    dim, mt, p = mappa[r]
+                    out[r] = self._hash(p, dim, mt, avanza)
+
+            # SSD e server si leggono insieme: due dischi diversi, due core
+            with ThreadPoolExecutor(2) as ex:
+                f1 = ex.submit(calcola, lato_ssd, src, hs)
+                f2 = ex.submit(calcola, lato_server, dst, hd)
+                f1.result()
+                f2.result()
+            for r in dubbi:
+                if hs.get(r) is not None and hs[r] == hd.get(r):
+                    uguali_cont += 1
+                elif dst[r][1] > src[r][1] + TOLLERANZA_DATA:
+                    recenti.append(r)
+                else:
+                    cambiati.append(r)
+            recenti.sort()
+            cambiati.sort()
         solo = sorted(r for r in dst if r not in src) if el["forma"] != "file" else []
         return {"nuovi": nuovi, "cambiati": cambiati, "recenti_server": recenti,
                 "solo_server": solo, "uguali": uguali, "uguali_contenuto": uguali_cont}
 
-    def _leggi_indice(self, disco, e, rel):
+    def _leggi_indice(self, disco, e, rel, avanza):
         """Elenco dei file dentro un .tzst: dalla cache se l'archivio non è cambiato, altrimenti
         lettura completa (decompressione al volo). Calcola anche l'hash dei file che hanno la
         stessa dimensione ma una data diversa rispetto al server, così il confronto è sul contenuto."""
@@ -827,7 +1010,7 @@ class Motore:
             return dst_cache[cima]
 
         try:
-            with FlussoArchivio(e.path, s.avanza) as flusso:
+            with FlussoArchivio(e.path, avanza) as flusso:
                 tf = tarfile.open(fileobj=flusso, mode="r|")
                 for m in tf:
                     self._controlla()
@@ -875,6 +1058,22 @@ class Motore:
         s.log(f"{rel}: archivio letto in {durata(dt)} ({mb(e.stat().st_size / max(dt, 0.001))}/s), checksum zstd corretto, {len(nf)} file")
         return {k: (v[0], v[1], None) for k, v in nf.items()}, set(nc), cima, nh
 
+    def _salva_indice(self, chiave, rel, cima, file, cartelle, dim_compresso):
+        """Dopo la copia di un archivio nuovo: il suo elenco va nella cache, così alla prossima analisi
+        risulta «identico» senza rileggerlo. Aggiorna anche il rapporto di compressione per le stime."""
+        _salva_indice_su_file(os.path.join(self.dati, "indici", chiave + ".json"),
+                              {"archivio": rel, "cima": cima, "file": file, "cartelle": sorted(cartelle), "hash": {}})
+        espansi = sum(v[0] for v in file.values())
+        if espansi and dim_compresso:
+            with self._lock_manifest:
+                v = self._velocita_note()
+                v.pop("misurate", None)
+                vecchio = v.get("rapporto_archivi")
+                nuovo = espansi / dim_compresso
+                v["rapporto_archivi"] = nuovo if vecchio is None else 0.7 * vecchio + 0.3 * nuovo
+                with open(os.path.join(self.dati, "velocita.json"), "w") as f:
+                    json.dump(v, f)
+
     def _controlla_destinazioni(self, elementi):
         visti = {}
         for el in elementi:
@@ -903,7 +1102,7 @@ class Motore:
         st = os.statvfs(self.dst_dir)
         return {
             "disco": disco, "sorgente": self.src_rel, "destinazione": self.dst_rel, "quando": time.time(), "elementi": elementi, "conteggi": conteggi,
-            "libero_server": st.f_bavail * st.f_frsize, "velocita": self._velocita_note(),
+            "libero_server": st.f_bavail * st.f_frsize, "velocita": {**self._velocita_note(), "paralleli_copia": PARALLELI_COPIA},
         }
 
     def _velocita_note(self):
@@ -952,43 +1151,59 @@ class Motore:
               f"quello che è già a posto resta a posto e alla ripresa si continua da lì.")
         t_scr = t_ver = 0.0
         b_tot = 0
+        self._attivi, self._fatte, self._fermata = [], 0, None
+        if len(lista) > 1 and PARALLELI_COPIA > 1:
+            s.log(f"Copio fino a {min(PARALLELI_COPIA, len(lista))} sessioni insieme.")
         with open(manifest_p, "a", encoding="utf-8") as manifest:
-            for i, (e, opz) in enumerate(lista, 1):
-                with s.lock:
-                    s.corrente = e["rel"]
-                    s.sotto = f"sessione {i} di {len(lista)}"
+
+            def lavora(i, e, opz):
+                if s.annulla:
+                    return {"rel": e["rel"], "esito": "non eseguita"}
+                fatti = {"file": 0, "byte": 0}
                 t0 = time.time()
-                self._parziale = {"file": 0, "byte": 0}
+                self._mostra(e["rel"], True, len(lista), "sessioni")
                 try:
-                    st = self._copia_voce(e, opz, manifest, manifest_p, giornale, i, len(lista))
-                    esiti.append({"rel": e["rel"], "esito": "ok", **st, "secondi": time.time() - t0})
-                    t_scr += st["t_scrittura"]
-                    t_ver += st["t_verifica"]
-                    b_tot += st["byte"]
+                    st = self._copia_voce(e, opz, manifest, manifest_p, giornale, i, len(lista), fatti)
+                    return {"rel": e["rel"], "esito": "ok", **st, "secondi": time.time() - t0}
                 except Annullato:
-                    esiti.append({"rel": e["rel"], "esito": "interrotta", **self._parziale})
-                    s.log(f"{e['rel']}: interrotta. I file già copiati e verificati restano: con una nuova analisi la sessione "
-                          f"risulta «da completare» e si riprende da lì.", "avviso")
-                    esiti += [{"rel": x["rel"], "esito": "non eseguita"} for x, _ in lista[i:]]
-                    break
+                    if not self._fermata:
+                        s.log(f"{e['rel']}: interrotta. I file già copiati e verificati restano: con una nuova analisi la sessione "
+                              f"risulta «da completare» e si riprende da lì.", "avviso")
+                    return {"rel": e["rel"], "esito": "interrotta", **fatti}
                 except Exception as ex:
-                    if not raggiungibile(self.src_dir):
-                        fermata = "ssd"
-                    elif not raggiungibile(self.dst_dir):
-                        fermata = "server"
-                    esiti.append({"rel": e["rel"], "esito": "errore", "motivo": str(ex), **self._parziale})
+                    fermata = "ssd" if not raggiungibile(self.src_dir) else "server" if not raggiungibile(self.dst_dir) else None
                     if fermata:
-                        s.log(("L'SSD non risponde più (scollegato?)." if fermata == "ssd" else "La cartella di arrivo sul server non risponde più.")
-                              + f" Mi fermo. I file già copiati e verificati restano ({self._parziale['file']} in questa sessione): "
-                              "ricollega, rimonta e fai una nuova analisi per riprendere.", "errore")
-                        esiti += [{"rel": x["rel"], "esito": "non eseguita"} for x, _ in lista[i:]]
-                        break
-                    s.log(f"{e['rel']}: ERRORE — {ex}", "errore")
+                        with s.lock:
+                            prima = self._fermata is None
+                            if prima:
+                                self._fermata = fermata
+                        if prima:
+                            s.annulla = True  # ferma anche le altre sessioni in corso
+                            s.log(("L'SSD non risponde più (scollegato?)." if fermata == "ssd" else "La cartella di arrivo sul server non risponde più.")
+                                  + " Mi fermo. I file già copiati e verificati restano: ricollega, rimonta e fai una nuova analisi per riprendere.", "errore")
+                    else:
+                        s.log(f"{e['rel']}: ERRORE — {ex}", "errore")
+                    return {"rel": e["rel"], "esito": "errore", "motivo": str(ex), **fatti}
+                finally:
+                    self._mostra(e["rel"], False, len(lista), "sessioni")
+
+            with ThreadPoolExecutor(PARALLELI_COPIA) as ex:
+                futuri = [ex.submit(lavora, i, e, opz) for i, (e, opz) in enumerate(lista, 1)]
+                for f in futuri:
+                    x = f.result()
+                    esiti.append(x)
+                    if x["esito"] == "ok":
+                        t_scr += x["t_scrittura"]
+                        t_ver += x["t_verifica"]
+                        b_tot += x["byte"]
+        fermata = self._fermata
         giornale.chiudi()
         self.ripristina(silenzioso=True)  # chiude il giornale: restano solo i file pronti per una ripresa
         if b_tot and t_scr and t_ver:
             v = self._velocita_note()
-            v.update(scrittura=b_tot / t_scr, verifica=b_tot / t_ver)
+            # scrittura e verifica: per sessione; copia: byte scritti per secondo, con tutte le sessioni insieme
+            v.update(scrittura=b_tot / t_scr, verifica=b_tot / t_ver, copia=b_tot / max(time.time() - s.inizio, 1),
+                     paralleli=PARALLELI_COPIA)
             v.pop("misurate", None)
             with open(os.path.join(self.dati, "velocita.json"), "w") as f:
                 json.dump(v, f)
@@ -1006,7 +1221,7 @@ class Motore:
             s.fase = "fine"
             s.corrente = s.sotto = ""
 
-    def _copia_voce(self, e, opz, manifest, manifest_p, giornale, i, n):
+    def _copia_voce(self, e, opz, manifest, manifest_p, giornale, i, n, fatti):
         s = self.stato
         rel = e["rel"]
         it = self._interno[rel]
@@ -1022,21 +1237,25 @@ class Motore:
         if not raggiungibile(self.dst_dir):
             raise ErroreIngest(f"la cartella di arrivo {self.dst_rel} non è raggiungibile")
         create, staged = [], []
-        fatti = self._parziale
+        rimandata = bool(e.get("lettura_rimandata"))  # archivio nuovo: il contenuto si scopre adesso
+        indice_file, indice_cartelle = {}, set()
         marcatore = os.path.join(dest_dir, MARCATORE) if e["forma"] != "file" else None
         t_ver = [0.0]
         t0 = time.time()
 
         def crea(d):
             """Come makedirs, ma si ricorda ogni cartella creata (per toglierla se resta vuota)."""
-            mancanti = []
-            while not os.path.isdir(d):
-                mancanti.append(d)
-                d = os.path.dirname(d)
-            for x in reversed(mancanti):
-                os.mkdir(x, 0o777)
-                os.chmod(x, 0o777)
-                create.append(x)
+            if os.path.isdir(d):
+                return
+            with self._lock_cartelle:  # più sessioni insieme possono creare la stessa cartella dell'anno
+                mancanti = []
+                while not os.path.isdir(d):
+                    mancanti.append(d)
+                    d = os.path.dirname(d)
+                for x in reversed(mancanti):
+                    os.mkdir(x, 0o777)
+                    os.chmod(x, 0o777)
+                    create.append(x)
 
         def voce_manifest(r):
             return "/".join(x for x in (self.dst_rel, e["dest"], r) if x)
@@ -1051,8 +1270,19 @@ class Motore:
             if os.path.lexists(tmp):
                 os.unlink(tmp)  # avanzo di un tentativo precedente
             giornale.scrivi(t="inizio", tmp=tmp)
-            with s.lock:
-                s.sotto = f"sessione {i} di {n} — scrivo {r}"
+            try:
+                return _scrivi(fonte, r, dim, mtime, conta, tmp, fin)
+            except BaseException:
+                # file a metà (archivio rovinato, SSD scollegato, Interrompi): non serve a niente, si toglie subito
+                try:
+                    if os.path.lexists(tmp):
+                        os.unlink(tmp)
+                    giornale.scrivi(t="scartato", tmp=tmp)
+                except OSError:
+                    pass  # ci pensa il ripristino
+                raise
+
+        def _scrivi(fonte, r, dim, mtime, conta, tmp, fin):
             h = hashlib.blake2b()
             letti = 0
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
@@ -1075,8 +1305,6 @@ class Motore:
             os.chmod(tmp, 0o666)
             os.utime(tmp, (mtime, mtime))
             hd = h.hexdigest()
-            with s.lock:
-                s.sotto = f"sessione {i} di {n} — verifico {r}"
             tv = time.time()
             h2 = hash_file(tmp, s.avanza, lambda: s.annulla)
             t_ver[0] += time.time() - tv
@@ -1092,10 +1320,16 @@ class Motore:
             giornale.scrivi(t="commit", tmp=tmp, fin=fin, old=vecchio, size=dim, hash=h,
                             manifest=manifest_p, voce=voce_manifest(r))
             sostituisci(tmp, fin, vecchio)
-            riga_manifest(manifest, h, voce_manifest(r))
-            manifest.flush()
-            os.fsync(manifest.fileno())
+            with self._lock_manifest:
+                riga_manifest(manifest, h, voce_manifest(r))
+                manifest.flush()
+                os.fsync(manifest.fileno())
             giornale.scrivi(t="fatto", tmp=tmp)
+            try:  # il file appena verificato non serve ricalcolarlo alla prossima analisi
+                st_f = os.stat(fin)
+                self.cache_hash.metti(CacheHash.chiave(fin, st_f.st_size, st_f.st_mtime), h)
+            except OSError:
+                pass
             fatti["file"] += 1
             fatti["byte"] += dim
             self.riprendibili.pop(fin, None)
@@ -1113,6 +1347,8 @@ class Motore:
                     os.chmod(marcatore, 0o666)
                 for c in sorted(it["src_dirs"]):
                     crea(os.path.join(dest_dir, c))
+                if rimandata:
+                    s.log(f"  {rel}: sessione nuova, leggo l'archivio e lo scompatto direttamente in {self.dst_rel}/{e['dest']}")
             # file temporanei di tentativi precedenti che non si possono riusare
             pronti = {r["tmp"] for r in self.riprendibili.values()}
             for p in it.get("residui", []):
@@ -1134,20 +1370,41 @@ class Motore:
                 cima = it.get("cima")
                 with FlussoArchivio(it["percorso"], s.avanza) as flusso:
                     tf = tarfile.open(fileobj=flusso, mode="r|")
+                    preparati = set()
                     for m in tf:
                         self._controlla()
                         parti = parti_sicure(m.name)
-                        if not parti or any(da_escludere(p) for p in parti) or not m.isfile():
+                        if not parti or any(da_escludere(p) for p in parti):
                             continue
-                        if cima:
-                            if parti[0] != cima or len(parti) < 2:
+                        if rimandata:
+                            if parti[0] != cima or (len(parti) < 2 and not m.isdir()):
+                                # non tutto sta in una cartella: serve l'analisi completa di questo archivio
+                                raise ErroreIngest("l'archivio non contiene un'unica cartella: rifai l'analisi, "
+                                                   "questa volta lo leggo per intero prima di copiarlo")
+                            if m.isdir():
+                                if len(parti) > 1:
+                                    indice_cartelle.add("/".join(parti[1:]))
+                                    crea(os.path.join(dest_dir, *parti[1:]))
                                 continue
-                            parti = parti[1:]
-                        r = "/".join(parti)
-                        if r not in da_scrivere:
-                            continue
-                        if m.size != src[r][0]:
-                            raise ErroreIngest(f"{r}: dimensione diversa dall'analisi (archivio cambiato?)")
+                            if not m.isfile():
+                                continue
+                            r = "/".join(parti[1:])
+                            indice_file[r] = (m.size, float(m.mtime))
+                            if r in preparati:  # lo stesso file due volte nell'archivio: vale l'ultimo
+                                staged[:] = [x for x in staged if x[3] != r]
+                        else:
+                            if not m.isfile():
+                                continue
+                            if cima:
+                                if parti[0] != cima or len(parti) < 2:
+                                    continue
+                                parti = parti[1:]
+                            r = "/".join(parti)
+                            if r not in da_scrivere:
+                                continue
+                            if m.size != src[r][0]:
+                                raise ErroreIngest(f"{r}: dimensione diversa dall'analisi (archivio cambiato?)")
+                        preparati.add(r)
                         fin = os.path.join(dest_dir, r)
                         rr = riusa.get(fin)
                         if (rr and rr["size"] == m.size and abs(rr["mtime"] - float(m.mtime)) < 0.001
@@ -1158,17 +1415,17 @@ class Motore:
                             riusati += 1
                             continue
                         staged.append((*scrivi(tf.extractfile(m), r, m.size, float(m.mtime), False), r, m.size))
-                    with s.lock:
-                        s.sotto = f"sessione {i} di {n} — leggo l'archivio fino in fondo (checksum)"
                     flusso.svuota()  # il checksum zstd di tutto l'archivio
                 s.log("  archivio letto fino in fondo: checksum zstd corretto"
                       + (f"; {riusati} file erano già scritti e verificati da una copia precedente" if riusati else ""))
-                mancanti = da_scrivere - {x[3] for x in staged}
+                mancanti = set() if rimandata else da_scrivere - {x[3] for x in staged}
                 if mancanti:
                     raise ErroreIngest(f"{len(mancanti)} file attesi non trovati nell'archivio, es. {sorted(mancanti)[:3]}")
                 for x in staged:
                     definitivo(*x)
                 staged.clear()
+                if rimandata:
+                    self._salva_indice(it["chiave_indice"], rel, cima, indice_file, indice_cartelle, e["dim_sorgente"])
             else:
                 for r in sorted(da_scrivere):
                     dim, mt, p = src[r]
@@ -1196,6 +1453,10 @@ class Motore:
                     "t_scrittura": time.time() - t0 - t_ver[0], "t_verifica": t_ver[0]}
         except BaseException as ex:
             dati_rovinati = isinstance(ex, ErroreIngest)
+            if rimandata and dati_rovinati:
+                # archivio nuovo che non si è lasciato copiare: alla prossima analisi si legge per intero,
+                # così il problema compare già nel riepilogo
+                open(os.path.join(self.dati, "indici", it["chiave_indice"] + ".leggi"), "w").close()
             if staged and dati_rovinati:
                 # archivio rovinato o cambiato: i file preparati da questo archivio non sono affidabili
                 for x in staged:
@@ -1211,12 +1472,19 @@ class Motore:
                     os.unlink(marcatore)
                 except OSError:
                     pass
-                for c in sorted(create, key=len, reverse=True):
-                    try:
-                        os.rmdir(c)
-                    except OSError:
-                        pass
+                with self._lock_cartelle:
+                    for c in sorted(create, key=len, reverse=True):
+                        try:
+                            os.rmdir(c)
+                        except OSError:
+                            pass
             raise
+
+
+def _salva_indice_su_file(pc, dati):
+    with open(pc + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(dati, f, ensure_ascii=False)
+    os.replace(pc + ".tmp", pc)
 
 
 def riga_manifest(f, h, percorso):

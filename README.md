@@ -6,7 +6,7 @@ Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture 
 
 ## Cosa fa
 1. **Scegli da dove a dove:** una cartella dell'SSD (es. `M1/1_wip`) e una cartella del server (es. `documenti/1_wip`).
-2. **Analisi, in sola lettura:** confronta file per file (nome, dimensione, data; contenuto se serve). Divide le sessioni in:
+2. **Analisi, in sola lettura.** Prima guarda quali sessioni dell'SSD ci sono già sul server: per un archivio basta leggerne l'inizio. Solo quelle si leggono e si confrontano file per file (nome, dimensione, data; contenuto se serve), più d'una alla volta. Un archivio nuovo non si legge adesso, ma una volta sola durante la copia. Divide le sessioni in:
    - **nuove** e **aggiornate sull'SSD**: da copiare;
    - **da completare**: copie interrotte in precedenza;
    - **identiche**: si possono cancellare dall'SSD;
@@ -19,6 +19,8 @@ Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture 
 ## Come protegge i dati
 - **L'SSD si legge soltanto:** è montato in sola lettura nel container e il programma non lo apre mai in scrittura.
 - **Gli archivi `.tzst` si scompattano al volo** dall'SSD, senza copia intermedia. Il checksum zstd di tutto l'archivio viene sempre controllato.
+- **Lavoro in parallelo:** un archivio zstd fatto di un solo blocco si decomprime su un core solo (circa 100 MB/s su una CPU del 2010). L'analisi lavora su 3 voci insieme e la copia su 2 sessioni insieme (variabili `PARALLELI_ANALISI` e `PARALLELI_COPIA`). Il giornale e il manifest sono condivisi e protetti.
+- **Cache degli hash:** gli hash già calcolati (per percorso, dimensione e data) stanno in `/data/hash.jsonl`. Un file che non è cambiato non si rilegge. Nei confronti SSD e server si leggono in contemporanea.
 - **Cache degli archivi:** l'elenco dei file di ogni archivio letto si conserva in `/data/indici`. Finché nome del disco, percorso, dimensione e data non cambiano, l'archivio non si rilegge: un progetto rimasto uguale risulta "identico" in pochi secondi anche dopo mesi. Con **"Rileggi tutti gli archivi"** l'analisi ignora la cache e ricontrolla il checksum di ogni archivio: serve a scoprire un archivio rovinato sull'SSD senza che data e dimensione siano cambiate. Un archivio trovato rovinato esce dalla cache.
 - **Ogni file:**
   1. si scrive con un nome temporaneo nascosto, calcolando l'hash BLAKE2b;
@@ -61,6 +63,7 @@ Gli aggiornamenti arrivano dal normale pulsante di aggiornamento della scheda Do
   - file di macOS.
 - `test/prova_interruzioni.sh`: blackout simulati (`kill -9`) a metà di una cartella e di un archivio, poi SSD scollegato durante la copia; ripresa e controllo finale con `diff -r` e `b2sum -c`. Gira su macOS con `gtar`, `zstd` e `gb2sum` di Homebrew.
 - `test/prova_ripristino.py`: blackout in ognuno dei momenti in cui un file viene sostituito. Gira anche nelle prove automatiche di GitHub.
+- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash. Crea i dati da sola, gira anche nelle prove automatiche.
 
 In locale, senza Docker:
 

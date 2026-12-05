@@ -17,9 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: compilazione
-        run: python3 -m py_compile app/motore.py app/server.py test/prova_ripristino.py
+        run: python3 -m py_compile app/motore.py app/server.py test/prova_ripristino.py test/prova_nuovi.py
       - name: ripristino dopo un blackout
         run: python3 -I test/prova_ripristino.py "$RUNNER_TEMP/ripristino" | tee /tmp/esito && grep -q "RIPRISTINO OK" /tmp/esito
+      - name: archivi nuovi, lavoro in parallelo, cache degli hash
+        run: python3 -I test/prova_nuovi.py "$RUNNER_TEMP/nuovi" | tee /tmp/esito2 && grep -q "NUOVI OK" /tmp/esito2
 
   immagine:
     needs: prove

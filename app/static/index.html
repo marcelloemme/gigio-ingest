@@ -330,13 +330,13 @@ function disegnaBenvenuto(st) {
         <div class="riga-campo"><span class="prefisso">server /</span><input id="in-dst" value="${esc(S.form.destinazione)}" placeholder="es. documenti/1_wip" spellcheck="false"><button data-sfoglia="destinazione">Scegli…</button></div>
       </div>
       <label class="spunta" style="margin-top:16px"><input type="checkbox" id="in-rileggi" ${S.form.rileggi ? "checked" : ""}> Rileggi tutti gli archivi, anche quelli già letti</label>
-      <div class="piccolo" style="margin-left:24px">Ignora la cache e controlla il checksum di ogni .tzst dell'SSD: scopre un archivio che si è rovinato senza cambiare data né dimensione. Utile una volta l'anno, o prima di fidarsi dell'SSD come copia d'emergenza. Ci vuole circa un'ora per ogni TB.</div>
+      <div class="piccolo" style="margin-left:24px">Ignora la cache: rilegge per intero ogni archivio che c'è anche sul server (controllando il checksum) e ricalcola gli hash dei file. Scopre un archivio che si è rovinato senza cambiare data né dimensione. Utile una volta l'anno, o prima di fidarsi dell'SSD come copia d'emergenza. Gli archivi nuovi si controllano comunque durante la copia.</div>
       <div style="display:flex; align-items:center; gap:16px; margin-top:20px; flex-wrap:wrap">
         <button class="primario" id="btn-analizza">Analizza</button>
         <span class="piccolo">Dentro la partenza, le cartelle con il nome di un anno (2024, 2025…) vengono aperte: ogni voce al loro interno è una sessione. Le altre voci sono sessioni a sé. Sul server ritrovi gli stessi percorsi.</span>
       </div>
     </div>
-    <div class="piccolo">Gli archivi compressi (.tzst) vanno letti per intero: la prima volta ci vuole circa un'ora per ogni TB di archivi. Quelli che non sono cambiati, le volte successive non si rileggono.</div>`;
+    <div class="piccolo">Gli archivi (.tzst) che ci sono già sul server vanno letti per intero per confrontarli, la prima volta; quelli che non sono cambiati, le volte successive non si rileggono. Gli archivi nuovi non si leggono nell'analisi ma solo durante la copia.</div>`;
   const aggiornaAvviso = () => {
     const disco = d.find((x) => x.nome === $("in-src").value.split("/")[0]);
     $("avviso-src").innerHTML = disco && !disco.sola_lettura
@@ -391,7 +391,7 @@ function disegnaLavoro(st) {
   const analisi = s.fase === "analisi";
   $("lav-titolo").textContent = analisi ? `Sto analizzando ${st.sorgente}` : `Sto copiando ${st.sorgente} → ${st.destinazione}`;
   $("lav-lead").innerHTML = analisi
-    ? "Leggo l'elenco delle sessioni dell'SSD, apro gli archivi per vedere cosa contengono e li confronto con il server. Solo lettura: non scrivo niente."
+    ? "Prima guardo quali sessioni dell'SSD ci sono già sul server. Solo quelle le leggo e le confronto, più d'una alla volta; quelle nuove non serve leggerle adesso: si leggono una volta sola durante la copia. Solo lettura: non scrivo niente."
     : "Ogni file si scrive con un nome temporaneo, si rilegge dal disco e si confronta con l'originale: solo se è identico prende il suo nome definitivo. Se salta la corrente o si scollega l'SSD, quello che è già a posto resta a posto e alla ripresa si continua da lì.";
   const p = s.totale ? Math.min(100, (100 * s.fatti) / s.totale) : 0;
   $("lav-perc").textContent = (p < 10 ? p.toFixed(1) : Math.floor(p)) + "%";
@@ -415,18 +415,20 @@ $("btn-interrompi").onclick = async () => {
 // ---------- 3. riepilogo ----------
 function velocita() { return S.analisi.velocita; }
 function stimaSecondi(els) {
-  const v = velocita(); let t = 0;
+  const v = velocita(); let t = 0, scrTot = 0;
   for (const e of els) {
     const scr = e.byte_da_scrivere || 0;
     const lett = e.forma === "archivio" ? e.dim_sorgente : scr;
     t += Math.max(lett / v.lettura_archivi, scr / v.scrittura) + scr / v.verifica;
+    scrTot += scr;
   }
-  return t;
+  if (v.copia) return scrTot / v.copia;  // misurata nelle copie precedenti, con le sessioni in parallelo
+  return t / Math.max(1, Math.min(v.paralleli_copia || 1, els.length));
 }
 function selezionate() { return S.analisi.elementi.filter((e) => S.scelte[e.rel]); }
 function cosaCambia(e) {
   const p = [];
-  if (e.stato === "nuova") return `${num(e.n_file)} file`;
+  if (e.stato === "nuova") return e.stimato ? "contenuto letto durante la copia" : `${num(e.n_file)} file`;
   if (e.n_nuovi) p.push(`${num(e.n_nuovi)} nuovi`);
   if (e.n_cambiati) p.push(`${num(e.n_cambiati)} cambiati`);
   if (e.n_piu_piccoli) p.push(`<span style="color:var(--errore)">${num(e.n_piu_piccoli)} più piccoli sull'SSD</span>`);
@@ -457,14 +459,14 @@ function disegnaRiepilogo() {
       <thead><tr><th style="width:34px"></th><th>Sessione</th><th>Forma sull'SSD</th><th>Cosa cambia</th><th style="text-align:right">Da scrivere</th></tr></thead><tbody>`;
     for (const e of els) {
       const id = btoa(unescape(encodeURIComponent(e.rel))).replace(/[^a-z0-9]/gi, "");
-      const forma = e.forma === "archivio" ? `archivio ${byte(e.dim_sorgente)} → ${byte(e.byte_espansi)}` : e.forma === "cartella" ? `cartella ${byte(e.byte_espansi)}` : esc(e.forma);
+      const forma = e.forma === "archivio" ? `archivio ${byte(e.dim_sorgente)} → ${e.stimato ? "~" : ""}${byte(e.byte_espansi)}` : e.forma === "cartella" ? `cartella ${byte(e.byte_espansi)}` : esc(e.forma);
       html += `<tr class="riga" data-rel="${esc(e.rel)}" data-id="${id}">
         <td>${e.selezionabile ? `<input type="checkbox" class="sel" data-rel="${esc(e.rel)}" ${S.scelte[e.rel] ? "checked" : ""}>` : ""}</td>
         <td class="nome">${e.da_controllare ? '<span class="badge b-errore">da controllare</span> ' : ""}${esc(e.rel)}${e.dest && e.dest !== e.rel ? `<div class="piccolo">→ ${esc(e.dest)}</div>` : ""}
           ${e.avvisi.map((x) => `<div class="piccolo" style="color:var(--avviso)">⚠︎ ${esc(x)}</div>`).join("")}</td>
         <td class="piccolo">${forma}</td>
         <td>${cosaCambia(e)}</td>
-        <td class="num">${e.byte_da_scrivere ? byte(e.byte_da_scrivere) : "—"}</td></tr>
+        <td class="num">${e.byte_da_scrivere ? (e.stimato ? "~" : "") + byte(e.byte_da_scrivere) : "—"}</td></tr>
         <tr class="dettaglio nascosto" id="d-${id}"><td></td><td colspan="4"></td></tr>`;
     }
     html += "</tbody></table></div></details>";
