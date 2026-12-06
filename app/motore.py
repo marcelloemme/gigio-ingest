@@ -71,6 +71,40 @@ def nfc(s):
     return unicodedata.normalize("NFC", s)
 
 
+def pulisci(nome):
+    """Nome di file o cartella come va scritto sul server: accenti in forma NFC (come li scrive Linux)
+    e senza spazi o punti in fondo. macOS li accetta, ma Samba non sa mostrarli al Mac e li
+    storpia in nomi tipo «25189Q~8»; e due nomi uguali a parte lo spazio confondono i confronti."""
+    n = nfc(nome).rstrip(" .")
+    return n or "_"
+
+
+def solo_pulizia(nome):
+    """Vero se il nome cambia per lo spazio o il punto finale (non solo per la forma degli accenti)."""
+    return pulisci(nome) != nfc(nome)
+
+
+def trova_reale(base, rel):
+    """Percorso reale sotto base di rel (nomi già puliti): il nome uguale, oppure l'unico nome che
+    pulito diventa uguale (es. «sessione » con lo spazio finale). None se non c'è.
+    Due nomi diversi che diventano uguali: errore, si sistemano a mano."""
+    p = base
+    for parte in [x for x in rel.split("/") if x]:
+        try:
+            with os.scandir(p) as it:
+                trovati = [x.path for x in it if pulisci(x.name) == parte]
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not trovati:
+            return None
+        if len(trovati) > 1:
+            nomi = ", ".join(f"«{os.path.basename(x)}»" for x in sorted(trovati))
+            raise ErroreIngest(f"sul server ci sono {len(trovati)} nomi che diventano «{parte}» togliendo spazi e punti "
+                               f"finali o normalizzando gli accenti ({nomi}): sistemali a mano, poi rifai l'analisi")
+        p = trovati[0]
+    return p
+
+
 def da_escludere(nome):
     return nome in ESCLUSI or nome.startswith("._")
 
@@ -268,34 +302,61 @@ def mtime_zip(zi):
 
 
 def parti_sicure(nome):
-    """Percorso di un membro tar -> lista di componenti NFC, rifiutando '..' e percorsi assoluti."""
+    """Percorso di un membro tar o zip -> lista di componenti puliti (vedi pulisci), rifiutando '..' e
+    percorsi assoluti."""
     parti = [p for p in nome.replace("\\", "/").split("/") if p not in ("", ".")]
     if any(p == ".." for p in parti) or nome.startswith("/"):
         raise ErroreIngest(f"percorso non sicuro nell'archivio: {nome!r}")
-    return [nfc(p) for p in parti]
+    return [pulisci(p) for p in parti]
 
 
-def scansiona(radice):
-    """Albero di una cartella: file {rel_nfc: (dim, mtime, percorso_reale)}, cartelle, residui."""
+def controlla_pulizia(origine, rel, nome):
+    """Per i membri di un archivio: due nomi diversi che puliti diventano uguali sono un errore (sul
+    server ne resterebbe uno solo). Ritorna vero se il nome cambia per uno spazio o un punto finale."""
+    grezzo = nome.replace("\\", "/").strip("/")
+    prima = origine.setdefault(rel, grezzo)
+    if prima != grezzo and nfc(prima) != nfc(grezzo):
+        raise ErroreIngest(f"nell'archivio «{prima}» e «{grezzo}» diventano lo stesso nome togliendo spazi e punti finali: "
+                           "rinominane uno e ricrea l'archivio")
+    return any(solo_pulizia(p) for p in grezzo.split("/") if p not in ("", "."))
+
+
+def indice_pulito(c):
+    """Un indice in cache vale solo se i suoi nomi sono già puliti (quelli vecchi erano solo NFC)."""
+    def ok(r):
+        return all(pulisci(p) == p for p in r.split("/"))
+    return (not c.get("cima") or ok(c["cima"])) and all(ok(r) for r in c.get("file", {})) and all(ok(r) for r in c.get("cartelle", []))
+
+
+def scansiona(radice, sporchi=None):
+    """Albero di una cartella: file {rel_pulito: (dim, mtime, percorso_reale)}, cartelle, residui, doppi.
+    I percorsi relativi usano i nomi puliti (vedi pulisci). doppi: nomi diversi che puliti diventano
+    uguali nella stessa cartella. Se c'è la lista sporchi, ci finiscono (percorso_reale, rel_pulito)
+    dei nomi che puliti cambiano."""
     file, cartelle, residui, doppi = {}, set(), [], []
     pila = [("", radice)]
     while pila:
         rel, p = pila.pop()
+        visti = set()
         with os.scandir(p) as it:
             for e in it:
                 if da_escludere(e.name):
                     continue
-                r = f"{rel}/{nfc(e.name)}" if rel else nfc(e.name)
                 if is_residuo(e.name):
                     residui.append(e.path)
                     continue
+                pulito = pulisci(e.name)
+                r = f"{rel}/{pulito}" if rel else pulito
+                if pulito in visti:
+                    doppi.append(r)
+                visti.add(pulito)
+                if sporchi is not None and pulito != e.name:
+                    sporchi.append((e.path, r))
                 if e.is_dir(follow_symlinks=False):
                     cartelle.add(r)
                     pila.append((r, e.path))
                 elif e.is_file(follow_symlinks=False):
                     st = e.stat(follow_symlinks=False)
-                    if r in file:
-                        doppi.append(r)
                     file[r] = (st.st_size, st.st_mtime, e.path)
     return file, cartelle, residui, doppi
 
@@ -698,7 +759,7 @@ class Motore:
                 for c in sorted(os.scandir(e.path), key=lambda c: c.name):
                     if da_escludere(c.name) or c.name.startswith("."):
                         continue
-                    voci.append((nfc(e.name), c))
+                    voci.append((pulisci(e.name), c))
             else:
                 voci.append(("", e))
         return voci
@@ -712,9 +773,9 @@ class Motore:
             if e.is_dir() and RE_ANNO.fullmatch(e.name):
                 for c in os.scandir(e.path):
                     if not da_escludere(c.name) and not c.name.startswith("."):
-                        idx.append(f"{nfc(e.name)}/{nfc(c.name)}")
+                        idx.append(f"{pulisci(e.name)}/{pulisci(c.name)}")
             else:
-                idx.append(nfc(e.name))
+                idx.append(pulisci(e.name))
         return idx
 
     def _analizza(self, disco, radice):
@@ -735,7 +796,7 @@ class Motore:
             piani, totale = [], 0
             for anno, e in voci:
                 self._controlla()
-                rel = f"{anno}/{nfc(e.name)}" if anno else nfc(e.name)
+                rel = f"{anno}/{pulisci(e.name)}" if anno else pulisci(e.name)
                 peso, info = self._prepara_voce(disco, anno, e, rel)
                 piani.append((anno, e, rel, peso, info))
                 totale += peso
@@ -814,9 +875,11 @@ class Motore:
         MB = 1 << 20
         try:
             if e.is_dir():
-                if not os.path.isdir(os.path.join(self.dst_dir, rel)):
+                reale = trova_reale(self.dst_dir, rel)
+                if not reale or not os.path.isdir(reale):
                     return MB, {}
-                sc = self._scansioni[e.path] = scansiona(e.path)
+                sp = []
+                sc = self._scansioni[e.path] = (*scansiona(e.path, sp), sp)
                 # sul server c'è: nel caso peggiore si legge tutto da tutte e due le parti
                 return MB + 2 * sum(v[0] for v in sc[0].values()), {}
             if e.is_file() and RE_ARCHIVIO.search(e.name):
@@ -828,7 +891,7 @@ class Motore:
                         with open(pc, encoding="utf-8") as f:
                             c = json.load(f)
                         dest = f"{anno}/{c['cima']}" if anno and c.get("cima") else (c.get("cima") or "")
-                        if dest and os.path.isdir(os.path.join(self.dst_dir, dest)):
+                        if dest and trova_reale(self.dst_dir, dest):
                             return MB + sum(v[0] for v in c["file"].values()), {}
                     except (OSError, ValueError, KeyError):
                         pass
@@ -838,7 +901,7 @@ class Motore:
                 cima = sbircia_archivio(e.path)
                 if cima:
                     dest = f"{anno}/{cima}" if anno else cima
-                    if not os.path.isdir(os.path.join(self.dst_dir, dest)):
+                    if not trova_reale(self.dst_dir, dest):
                         return MB, {"rimandata": True, "cima": cima, "chiave": chiave}
                 return e.stat().st_size, {}
         except Annullato:
@@ -849,36 +912,47 @@ class Motore:
 
     def _analizza_voce(self, disco, anno, e, rel, idx_server, info, avanza):
         s = self.stato
-        nome = nfc(e.name)
+        nome = pulisci(e.name)
         el = {"rel": rel, "avvisi": [], "simili": []}
+        sistemati_ssd = [nfc(e.name)] if solo_pulizia(e.name) else []
         interno = {"percorso": e.path}
         if info.get("errore"):
             raise ErroreIngest(info["errore"])
         if e.is_dir():
             el["forma"] = "cartella"
-            src, src_dirs, residui_src, doppi = self._scansioni.get(e.path) or scansiona(e.path)
+            sc = self._scansioni.get(e.path)
+            if not sc:
+                sp = []
+                sc = (*scansiona(e.path, sp), sp)
+            src, src_dirs, residui_src, doppi, sp = sc
             if doppi:
-                el["avvisi"].append(f"{len(doppi)} nomi uguali dopo la normalizzazione degli accenti: {doppi[:3]}")
+                el.update(stato="errore", n_file=len(src), dim_sorgente=sum(v[0] for v in src.values()))
+                el["avvisi"].append(f"sull'SSD {len(doppi)} nomi diventano uguali togliendo spazi e punti finali o "
+                                    f"normalizzando gli accenti (es. {', '.join(doppi[:3])}): sul server ne resterebbe uno solo. "
+                                    "Rinominali sull'SSD e rifai l'analisi")
+                return el
+            sistemati_ssd += [os.path.relpath(pr, e.path) for pr, _ in sp if solo_pulizia(os.path.basename(pr))]
             dest = rel
             el["dim_sorgente"] = sum(v[0] for v in src.values())
         elif e.is_file() and RE_ARCHIVIO.search(e.name):
             el["forma"] = "archivio"
             el["dim_sorgente"] = e.stat().st_size
             cima = info.get("cima")
-            if info.get("rimandata") and not os.path.isdir(os.path.join(self.dst_dir, f"{anno}/{cima}" if anno else cima)):
+            if info.get("rimandata") and not trova_reale(self.dst_dir, f"{anno}/{cima}" if anno else cima):
                 # sessione nuova: il contenuto si legge (una volta sola) durante la copia
                 src, src_dirs, interno["hash_src"] = {}, set(), {}
                 el["lettura_rimandata"] = True
                 interno["chiave_indice"] = info["chiave"]
             else:
-                src, src_dirs, cima, interno["hash_src"] = self._leggi_indice(disco, e, rel, avanza)
+                src, src_dirs, cima, interno["hash_src"], puliti = self._leggi_indice(disco, e, rel, avanza)
+                sistemati_ssd += puliti
             if cima:
                 dest = f"{anno}/{cima}" if anno else cima
-                stelo = RE_ARCHIVIO.sub("", nome)
+                stelo = pulisci(RE_ARCHIVIO.sub("", e.name))
                 if cima != stelo:
                     el["avvisi"].append(f"il nome dell'archivio ({stelo}) è diverso dalla cartella che contiene ({cima}): uso {cima}")
             else:
-                stelo = RE_ARCHIVIO.sub("", nome)
+                stelo = pulisci(RE_ARCHIVIO.sub("", e.name))
                 dest = f"{anno}/{stelo}" if anno else stelo
                 el["avvisi"].append("l'archivio non contiene un'unica cartella: estraggo il contenuto in una cartella con il nome dell'archivio")
             interno["cima"] = cima
@@ -905,24 +979,49 @@ class Motore:
         dest_dir = os.path.join(self.dst_dir, dest) if dest else self.dst_dir
         interno.update(src=src, src_dirs=src_dirs, dest_dir=dest_dir)
 
-        # Stato sul server
+        # Stato sul server. Nomi «sporchi» (spazio o punto finale, accenti NFD): si riconoscono come la
+        # stessa cosa e, con la spunta, si rinominano; così non nasce una seconda cartella accanto.
+        sporchi = []
         if el["forma"] == "file":
-            p = os.path.join(dest_dir, nome)
+            pulito = os.path.join(dest_dir, nome)
+            p = trova_reale(self.dst_dir, f"{dest}/{nome}" if dest else nome)
             dst = {}
-            if os.path.isfile(p):
+            if p and os.path.isfile(p):
                 st = os.stat(p)
                 dst[nome] = (st.st_size, st.st_mtime, p)
+                if p != pulito:
+                    sporchi.append((p, nome))
             residui = []
             esiste = bool(dst)
+            reale = dest_dir
         else:
-            esiste = os.path.isdir(dest_dir)
-            dst, _, residui, _ = scansiona(dest_dir) if esiste else ({}, set(), [], [])
+            reale = trova_reale(self.dst_dir, dest) if dest else self.dst_dir
+            esiste = bool(reale) and os.path.isdir(reale)
+            dst, _, residui, doppi_srv = scansiona(reale, sporchi) if esiste else ({}, set(), [], [])
+            if doppi_srv:
+                el["stato"] = "errore"
+                el["avvisi"].append(f"sul server, in {dest}, {len(doppi_srv)} nomi diventano uguali togliendo spazi e punti "
+                                    f"finali o normalizzando gli accenti (es. {', '.join(doppi_srv[:3])}): sistemali a mano e rifai l'analisi")
+                return el
+            if esiste and reale != dest_dir:
+                sporchi.append((reale, ""))  # la cartella della sessione, per ultima
+        # dal più profondo al meno profondo: ogni rinomina lascia validi i percorsi che restano
+        sporchi.sort(key=lambda x: -x[0].count(os.sep))
+        interno["sporchi"] = sporchi
+        if sporchi:
+            el["avvisi"].append(f"sul server {len(sporchi)} nomi finiscono con uno spazio o un punto, o hanno gli accenti "
+                                "nella forma di macOS (dal Mac via SMB si vedono storpiati, tipo «25189Q~8»): "
+                                "se la spunti, li rinomino come sull'SSD")
+        el["da_rinominare"] = [f"{os.path.relpath(pr, self.dst_dir)} → {os.path.join(dest, r) if r else dest}" for pr, r in sporchi]
+        if sistemati_ssd:
+            el["avvisi"].append(f"{len(sistemati_ssd)} nomi sull'SSD finiscono con uno spazio o un punto "
+                                f"(es. «{sistemati_ssd[0]}»): sul server li scrivo senza, così dal Mac via SMB si leggono bene")
         interno["dst"] = dst
         pronti = {r["tmp"] for r in self.riprendibili.values()}
         riusabili = [p for p in residui if p in pronti]
         altri = [p for p in residui if p not in pronti]
         interno["residui"] = altri
-        incompleta = bool(esiste and el["forma"] != "file" and os.path.exists(os.path.join(dest_dir, MARCATORE)))
+        incompleta = bool(esiste and el["forma"] != "file" and os.path.exists(os.path.join(reale, MARCATORE)))
         if incompleta:
             el["avvisi"].append("una copia precedente di questa sessione si è interrotta: i file già copiati e verificati sono a posto, copio solo quello che manca")
         if riusabili:
@@ -957,7 +1056,7 @@ class Motore:
             el["stato"] = "conflitto"
         elif incompleta:
             el["stato"] = "da_completare"
-        elif el["nuovi"] or el["cambiati"] or el["solo_server"]:
+        elif el["nuovi"] or el["cambiati"] or el["solo_server"] or sporchi:
             el["stato"] = "aggiornata"  # anche solo pulita sull'SSD: con la spunta il server diventa uguale
         else:
             el["stato"] = "identica"
@@ -997,6 +1096,8 @@ class Motore:
                     extra.append(f"{len(el[k])} {n}")
             if el.get("uguali_contenuto"):
                 extra.append(f"{el['uguali_contenuto']} uguali nel contenuto ma con data diversa")
+            if el.get("da_rinominare"):
+                extra.append(f"{len(el['da_rinominare'])} nomi da sistemare sul server")
         return f"{el['rel']} ({el['forma']}, {el['n_file']} file, {mb(el['byte_espansi'])}): {f}" + (f" — {', '.join(extra)}" if extra else "")
 
     def _confronta(self, src, dst, hash_src, el, interno, avanza):
@@ -1051,14 +1152,18 @@ class Motore:
         chiave = self._chiave_indice(disco, e)
         pc = os.path.join(self.dati, "indici", chiave + ".json")
         anno = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        c = None
         if os.path.exists(pc) and not self.rileggi:
             with open(pc, encoding="utf-8") as f:
                 c = json.load(f)
+            if not indice_pulito(c):
+                c = None  # scritto prima della pulizia dei nomi, con nomi che ora cambiano: si rilegge
+        if c is not None and not self.rileggi:
             src = {k: (v[0], v[1], None) for k, v in c["file"].items()}
             interno_hash = c.get("hash", {})
             cima = c.get("cima")
             # servono hash che non abbiamo? allora si rilegge
-            dest_dir = os.path.join(self.dst_dir, f"{anno}/{cima}" if anno else cima) if cima else None
+            dest_dir = trova_reale(self.dst_dir, f"{anno}/{cima}" if anno else cima) if cima else None
             mancano = False
             if dest_dir and os.path.isdir(dest_dir):
                 dst, _, _, _ = scansiona(dest_dir)
@@ -1069,17 +1174,17 @@ class Motore:
                         break
             if not mancano:
                 s.log(f"{rel}: elenco dei file dalla cache (archivio non cambiato dall'ultima lettura)")
-                return src, set(c.get("cartelle", [])), cima, interno_hash
+                return src, set(c.get("cartelle", [])), cima, interno_hash, c.get("puliti", [])
         s.log(f"{rel}: leggo l'archivio per intero ({mb(e.stat().st_size)})…")
         t0 = time.time()
         file, cartelle, hashes = {}, set(), {}
         cima_tent, cime = None, set()
-        dst_cache = {}
+        dst_cache, origine, puliti = {}, {}, []
 
         def dst_per(cima):
             if cima not in dst_cache:
-                dd = os.path.join(self.dst_dir, f"{anno}/{cima}" if anno else cima)
-                dst_cache[cima] = scansiona(dd)[0] if os.path.isdir(dd) else {}
+                dd = trova_reale(self.dst_dir, f"{anno}/{cima}" if anno else cima)
+                dst_cache[cima] = scansiona(dd)[0] if dd and os.path.isdir(dd) else {}
             return dst_cache[cima]
 
         try:
@@ -1094,6 +1199,8 @@ class Motore:
                     if cima_tent is None:
                         cima_tent = parti[0]
                     rel_m = "/".join(parti)
+                    if controlla_pulizia(origine, rel_m, m.name):
+                        puliti.append(m.name)
                     if m.isdir():
                         cartelle.add(rel_m)
                         continue
@@ -1125,11 +1232,47 @@ class Motore:
         else:
             nf, nh, nc = file, {}, sorted(cartelle)
         with open(pc + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"archivio": rel, "cima": cima, "file": nf, "cartelle": nc, "hash": nh}, f, ensure_ascii=False)
+            json.dump({"archivio": rel, "cima": cima, "file": nf, "cartelle": nc, "hash": nh, "puliti": puliti}, f, ensure_ascii=False)
         os.replace(pc + ".tmp", pc)
         dt = time.time() - t0
         s.log(f"{rel}: archivio letto in {durata(dt)} ({mb(e.stat().st_size / max(dt, 0.001))}/s), checksum zstd corretto, {len(nf)} file")
-        return {k: (v[0], v[1], None) for k, v in nf.items()}, set(nc), cima, nh
+        return {k: (v[0], v[1], None) for k, v in nf.items()}, set(nc), cima, nh, puliti
+
+    def _rinomina_sporchi(self, e, it, manifest_p):
+        """Nomi del server con spazio o punto finale (o accenti NFD): prendono il nome pulito, dal più
+        profondo alla cartella della sessione. Non si sovrascrive niente: se il nome pulito c'è già, ci si
+        ferma. L'elenco resta accanto al manifest (…rinominati) e nel log."""
+        s = self.stato
+        elenco = (manifest_p[:-3] if manifest_p.endswith(".b2") else manifest_p) + ".rinominati"
+        n = 0
+        for reale, _ in it["sporchi"]:
+            self._controlla()
+            if not os.path.lexists(reale):
+                continue
+            nuovo = os.path.join(os.path.dirname(reale), pulisci(os.path.basename(reale)))
+            if os.path.lexists(nuovo):
+                raise ErroreIngest(f"non posso rinominare «{os.path.relpath(reale, self.dst_dir)}»: "
+                                   f"c'è già «{os.path.relpath(nuovo, self.dst_dir)}». Sistemalo a mano e rifai l'analisi")
+            with self._lock_manifest:
+                with open(elenco, "a", encoding="utf-8") as f:
+                    f.write(f"{os.path.relpath(reale, self.dst_dir)}\t{os.path.relpath(nuovo, self.dst_dir)}\t"
+                            f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.rename(reale, nuovo)
+            n += 1
+            s.log(f"  rinominato sul server: «{os.path.relpath(reale, self.dst_dir)}» → «{os.path.basename(nuovo)}»", "avviso")
+        if n:
+            scrivi_sul_disco()
+        if e["forma"] != "file" and os.path.isdir(it["dest_dir"]):
+            # i percorsi reali sono cambiati: si rilegge la cartella (per eliminare i file solo sul server
+            # e i temporanei servono i nomi nuovi)
+            dst, _, residui, _ = scansiona(it["dest_dir"])
+            it["dst"], it["residui"] = dst, residui
+        elif e["forma"] == "file":
+            it["dst"] = {r: (v[0], v[1], os.path.join(it["dest_dir"], r)) for r, v in it["dst"].items()}
+        it["sporchi"] = []
+        return n
 
     def _elimina_solo_server(self, e, it, manifest_p, voce_manifest, fatti):
         """File che ci sono solo sul server: si eliminano, salvo quelli cambiati dopo l'analisi.
@@ -1462,6 +1605,10 @@ class Motore:
             s.log(f"  {'sostituito' if vecchio else 'scritto'} e verificato: {r} ({mb(dim)})")
 
         try:
+            # prima di scrivere: i nomi sporchi del server prendono il nome pulito, altrimenti si creerebbe
+            # una seconda cartella accanto a quella vecchia
+            if it.get("sporchi"):
+                self._rinomina_sporchi(e, it, manifest_p)
             if marcatore:
                 crea(dest_dir)
                 if not os.path.exists(marcatore):
@@ -1496,13 +1643,14 @@ class Motore:
                 cima = it.get("cima")
                 with FlussoArchivio(it["percorso"], s.avanza) as flusso:
                     tf = tarfile.open(fileobj=flusso, mode="r|")
-                    preparati = set()
+                    preparati, origine = set(), {}
                     for m in tf:
                         self._controlla()
                         parti = parti_sicure(m.name)
                         if not parti or any(da_escludere(p) for p in parti):
                             continue
                         if rimandata:
+                            controlla_pulizia(origine, "/".join(parti), m.name)
                             if parti[0] != cima or (len(parti) < 2 and not m.isdir()):
                                 # non tutto sta in una cartella: serve l'analisi completa di questo archivio
                                 raise ErroreIngest("l'archivio non contiene un'unica cartella: rifai l'analisi, "
@@ -1649,7 +1797,7 @@ class Motore:
             if e.is_dir() and RE_ANNO.fullmatch(e.name):
                 for c in sorted(os.scandir(e.path), key=lambda c: c.name):
                     if c.is_file() and not c.name.startswith(".") and RE_ESPANDIBILE.search(c.name):
-                        voci.append((nfc(e.name), c))
+                        voci.append((pulisci(e.name), c))
             elif e.is_file() and RE_ESPANDIBILE.search(e.name):
                 voci.append(("", e))
         return voci
@@ -1669,7 +1817,7 @@ class Motore:
             elementi = []
             for anno, e in candidati:
                 self._controlla()
-                rel = f"{anno}/{nfc(e.name)}" if anno else nfc(e.name)
+                rel = f"{anno}/{pulisci(e.name)}" if anno else pulisci(e.name)
                 s.corrente = rel
                 try:
                     el = self._esamina_archivio(e.path, rel)
@@ -1708,7 +1856,7 @@ class Motore:
     def _esamina_archivio(self, percorso, rel):
         """Indice dell'archivio (per uno .zip si legge solo la directory finale, senza estrarre)."""
         nome = nfc(os.path.basename(percorso))
-        stelo = RE_ESPANDIBILE.sub("", nome)
+        stelo = pulisci(RE_ESPANDIBILE.sub("", nome))
         el = {"rel": rel, "dim": os.path.getsize(percorso), "avvisi": [], "stelo": stelo}
         if nome.lower().endswith(".zip"):
             el["formato"] = "zip"
@@ -1737,6 +1885,10 @@ class Motore:
         if not cima:
             el["avvisi"].append(f"i file non stanno in un'unica cartella: li metto in «{stelo}»")
         dest_dir = os.path.join(self.esp_dir, *el["dest"].split("/"))
+        reale = trova_reale(self.esp_dir, el["dest"])
+        if reale and reale != dest_dir:
+            raise ErroreIngest(f"c'è già «{os.path.relpath(reale, self.esp_dir)}», con uno spazio o un punto finale nel nome: "
+                               "rinominala (o falla sistemare dall'ingest dell'SSD), poi cerca di nuovo")
         if os.path.lexists(dest_dir):
             if not os.path.isdir(dest_dir):
                 raise ErroreIngest(f"c'è già un file che si chiama {el['dest']}")
@@ -1997,7 +2149,7 @@ def togli_cartelle_in_piu(radice, tenere):
     for d, _, _ in os.walk(radice, topdown=False):
         if d == radice:
             continue
-        if nfc(os.path.relpath(d, radice)).replace(os.sep, "/") in tenere:
+        if "/".join(pulisci(p) for p in os.path.relpath(d, radice).split(os.sep)) in tenere:
             continue
         try:
             with os.scandir(d) as it:

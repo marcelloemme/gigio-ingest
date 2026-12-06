@@ -32,7 +32,8 @@ Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture 
   - un giornale delle operazioni, sincronizzato a ogni passo, permette al riavvio di finire o annullare quello che era a metà;
   - alla nuova analisi la sessione risulta "da completare" e si copia solo quello che manca;
   - per gli archivi, i file già scritti e verificati non si riscrivono.
-- **Nomi:** convertiti in Unicode NFC (macOS scrive gli accenti in NFD). `._*`, `.DS_Store`, `__MACOSX` e simili non si copiano.
+- **Nomi:** convertiti in Unicode NFC (macOS scrive gli accenti in NFD) e senza spazi o punti in fondo. macOS accetta `sessione ` o `foto.jpg.`, ma Samba non sa mostrarli al Mac e li storpia in nomi tipo `25189Q~8`. Sul server si scrivono puliti; uno spazio in mezzo al nome (`foto 1.jpg`) va bene e resta. `._*`, `.DS_Store`, `__MACOSX` e simili non si copiano.
+- **Nomi sporchi già sul server** (copiati prima così): l'analisi li riconosce come la stessa sessione, la segna «aggiornata» con «N nomi da sistemare» e, con la spunta, li rinomina prima di scrivere. Così accanto alla vecchia cartella non ne nasce una seconda. L'elenco dei rinominati resta accanto al manifest (`…rinominati`). Due nomi diversi che puliti diventano uguali (per esempio `a.jpg` e `a.jpg `, sull'SSD, in un archivio o sul server) bloccano la sessione: sul server ne resterebbe uno solo, quindi vanno rinominati a mano.
 - **Permessi:** file `666` e cartelle `777`, proprietario `nobody:users`, come il resto delle share di Unraid.
 - **Sessioni che ci sono già sul server (aggiornate, conflitti, copie da completare):** la versione dell'SSD è quella buona. Se la sessione è spuntata, sul server diventa uguale a quella dell'SSD. Prima si scrivono e si verificano i file nuovi e cambiati; poi si eliminano i file che ci sono solo sul server, tranne quelli cambiati dopo l'analisi, e si tolgono le cartelle rimaste vuote. L'elenco dei file eliminati finisce accanto al manifest (`manifest/…eliminati`). Una sessione con file più piccoli sull'SSD o con file da eliminare è segnata «da controllare» e non viene spuntata da sola.
 - **Nessun accesso a `/mnt/diskX` o `/mnt/cache`:** il container vede solo le user share, quindi non può mescolare share e dischi nella stessa copia (un problema noto di Unraid).
@@ -63,7 +64,7 @@ Dalla pagina iniziale, **"Cerca archivi da espandere"** in una cartella del serv
 - per uno `.zip` legge solo l'indice; mostra l'elenco con le spunte e niente si tocca finché non si conferma.
 
 Per ogni archivio spuntato:
-1. estrae in una cartella temporanea nascosta accanto (`.gigio-espansione-…`), senza la roba di macOS e con i nomi in NFC;
+1. estrae in una cartella temporanea nascosta accanto (`.gigio-espansione-…`), senza la roba di macOS e con i nomi puliti (NFC, senza spazi o punti in fondo);
 2. controlla ogni file: CRC-32 dello zip o checksum zstd, poi l'hash del file riletto;
 3. scrive tutto sui dischi e dà alla cartella il nome dell'archivio (anche se dentro la cartella ha un altro nome);
 4. aggiunge gli hash al manifest e solo allora cancella l'archivio, annotandolo in `manifest/…eliminati`.
@@ -78,8 +79,8 @@ Se la cartella c'è già, la confronta file per file con l'archivio e cancella s
   - file di macOS.
 - `test/prova_interruzioni.sh`: blackout simulati (`kill -9`) a metà di una cartella e di un archivio, poi SSD scollegato durante la copia; ripresa e controllo finale con `diff -r` e `b2sum -c`. Gira su macOS con `gtar`, `zstd` e `gb2sum` di Homebrew.
 - `test/prova_ripristino.py`: blackout in ognuno dei momenti in cui un file viene sostituito. Gira anche nelle prove automatiche di GitHub.
-- `test/prova_archivi.py`: espansione degli archivi già sul server (zip normali, con file sciolti, con un'altra cartella dentro, `.tzst`, zip rovinato, cartella già presente identica o diversa, consegne dentro le sessioni, Interrompi a metà).
-- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash, sostituzione completa di una sessione già sul server, scritture a gruppi con Interrompi a metà di una cartella e di un archivio. Crea i dati da sola, gira anche nelle prove automatiche.
+- `test/prova_archivi.py`: espansione degli archivi già sul server (zip normali, con file sciolti, con un'altra cartella dentro, `.tzst`, zip rovinato, cartella già presente identica o diversa, consegne dentro le sessioni, nomi con lo spazio finale, Interrompi a metà).
+- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash, sostituzione completa di una sessione già sul server, scritture a gruppi con Interrompi a metà di una cartella e di un archivio, nomi con spazio o punto finale (puliti in copia, cartella sporca già sul server rinominata, nomi che diventano uguali bloccati). Crea i dati da sola, gira anche nelle prove automatiche.
 
 In locale, senza Docker:
 

@@ -13,7 +13,10 @@ Casi:
   (file in più eliminati, cartelle rimaste vuote tolte, elenco degli eliminati accanto al manifest),
   salvo i file cambiati sul server dopo l'analisi; una sessione solo pulita sull'SSD risulta aggiornata;
 - scritture forzate a gruppi (qui gruppi da 3 file) e Interrompi a metà di una cartella e di un archivio:
-  i file già verificati restano (cartella) o si riusano (archivio), niente file a metà, la ripresa completa tutto.
+  i file già verificati restano (cartella) o si riusano (archivio), niente file a metà, la ripresa completa tutto;
+- nomi con spazio o punto finale (Samba li mostra al Mac storpiati, tipo «25189Q~8»): sul server si scrivono
+  puliti, una cartella già copiata con il nome sporco si riconosce e si rinomina invece di duplicarla, due nomi
+  che puliti diventano uguali (sull'SSD o sul server) bloccano la sessione.
 """
 import hashlib
 import io
@@ -305,6 +308,63 @@ try:
         controlla(fa == fb, f"{os.path.basename(srv_d)}: sul server tutti e soli i 40 file ({len(fb)})")
     el, log = analizza()
     controlla(el["2024/240301_Lunga"]["stato"] == "identica" and el["2025/250501_LungoArch.tzst"]["stato"] == "identica", "dopo la ripresa: identiche")
+
+    print("== 8. nomi con spazio o punto finale")
+    # sessione dell'SSD con lo spazio finale, già copiata così sul server da una versione vecchia
+    G_ssd, G_vecchia = os.path.join(SSD, "2025", "250403_Giacosa 35 "), os.path.join(SRV, "2025", "250403_Giacosa 35 ")
+    G_srv = os.path.join(SRV, "2025", "250403_Giacosa 35")
+    dati_g, dati_h = R(300_000), R(200_000)
+    for base in (G_ssd, G_vecchia):
+        scrivi(os.path.join(base, "Capture", "a.RAF"), dati_g)
+        scrivi(os.path.join(base, "Output", "foto.jpg "), dati_h)
+    scrivi(os.path.join(G_ssd, "Output", "nuovo.jpg"), R(50_000))
+    scrivi(os.path.join(G_ssd, "Output", "spazio dentro.jpg"), R(10_000))  # spazio in mezzo: va bene così
+    # sessione nuova con nomi sporchi, cartella e archivio
+    scrivi(os.path.join(SSD, "2025", "250404_Nuova. ", "x.jpg."), R(60_000))
+    scrivi(os.path.join(SSD, "2025", "250404_Nuova. ", "Sotto.", "y.jpg"), R(60_000))
+    archivio(os.path.join(SSD, "2025", "250405_Arch .tzst"), [("250405_Arch ", None), ("250405_Arch /Capture", None),
+                                                               ("250405_Arch /Capture/b.RAF ", R(80_000))])
+    # due nomi che puliti diventano uguali: sull'SSD e sul server
+    scrivi(os.path.join(SSD, "2025", "250406_Doppio", "a.jpg"), R(1000))
+    scrivi(os.path.join(SSD, "2025", "250406_Doppio", "a.jpg "), R(1000))
+    scrivi(os.path.join(SSD, "2024", "240601_X", "a.jpg"), R(1000))
+    scrivi(os.path.join(SRV, "2024", "240601_X", "a.jpg"), R(1000))
+    scrivi(os.path.join(SRV, "2024", "240601_X ", "a.jpg"), R(1000))
+
+    el, log = analizza()
+    g = el.get("2025/250403_Giacosa 35")
+    controlla(g is not None and g["stato"] == "aggiornata" and g["n_da_rinominare"] == 2 and g["selezionata"],
+              f"250403_Giacosa 35: riconosciuta (non nuova), 2 nomi da sistemare, spuntata — {g and (g['stato'], g.get('n_da_rinominare'))}")
+    controlla(g is not None and g["n_nuovi"] == 2 and g["n_solo_server"] == 0, "250403_Giacosa 35: 2 file nuovi, niente da eliminare")
+    controlla(g is not None and any("finiscono con uno spazio" in x for x in g["avvisi"]), "250403_Giacosa 35: avviso sui nomi")
+    n = el.get("2025/250404_Nuova")
+    controlla(n is not None and n["stato"] == "nuova" and n["dest"] == "2025/250404_Nuova", "250404_Nuova: nuova, destinazione con il nome pulito")
+    ar = el.get("2025/250405_Arch .tzst")
+    controlla(ar is not None and ar["stato"] == "nuova" and ar["dest"] == "2025/250405_Arch", f"250405_Arch: destinazione pulita — {ar and ar['dest']}")
+    d = el.get("2025/250406_Doppio")
+    controlla(d is not None and d["stato"] == "errore" and not d["selezionabile"], "250406_Doppio (a.jpg e «a.jpg »): errore, non copiabile")
+    x = el.get("2024/240601_X")
+    controlla(x is not None and x["stato"] == "errore" and "sistemali a mano" in " ".join(x["avvisi"]), "240601_X: due cartelle sul server, errore")
+
+    es = copia(["2025/250403_Giacosa 35", "2025/250404_Nuova", "2025/250405_Arch .tzst"])
+    controlla(all(v["esito"] == "ok" for v in es.values()), f"copia dei nomi sporchi: ok — {[v['esito'] for v in es.values()]}")
+    controlla(not os.path.exists(G_vecchia) and os.path.isdir(G_srv), "250403_Giacosa 35: la cartella con lo spazio è stata rinominata, non duplicata")
+    fg, dg = albero(G_srv)
+    controlla(fg == {"Capture/a.RAF", "Output/foto.jpg", "Output/nuovo.jpg", "Output/spazio dentro.jpg"}, f"250403_Giacosa 35: nomi puliti sul server — {sorted(fg)}")
+    controlla(open(os.path.join(G_srv, "Output", "foto.jpg"), "rb").read() == dati_h, "250403_Giacosa 35: il file rinominato è intatto")
+    fn, dn = albero(os.path.join(SRV, "2025", "250404_Nuova"))
+    controlla(fn == {"x.jpg", "Sotto/y.jpg"}, f"250404_Nuova: nomi puliti — {sorted(fn)}")
+    fa_, _ = albero(os.path.join(SRV, "2025", "250405_Arch"))
+    controlla(fa_ == {"Capture/b.RAF"}, f"250405_Arch: nomi puliti — {sorted(fa_)}")
+    sporchi = [y for x, ds, fs in os.walk(SRV) for y in ds + fs if y != y.rstrip(" .") and not x.endswith("240601_X ") and y != "240601_X "]
+    controlla(not sporchi, f"sul server nessun altro nome con spazio o punto finale — {sporchi}")
+    rin = [l.split("\t")[:2] for f in os.listdir(os.path.join(DATI, "manifest")) if f.endswith(".rinominati")
+           for l in open(os.path.join(DATI, "manifest", f), encoding="utf-8")]
+    controlla(sorted(rin) == sorted([["2025/250403_Giacosa 35 /Output/foto.jpg ", "2025/250403_Giacosa 35 /Output/foto.jpg"],
+                                     ["2025/250403_Giacosa 35 ", "2025/250403_Giacosa 35"]]), f"elenco dei rinominati accanto al manifest: {rin}")
+    el, log = analizza()
+    controlla(all(el[r]["stato"] == "identica" for r in ("2025/250403_Giacosa 35", "2025/250404_Nuova", "2025/250405_Arch .tzst")),
+              f"dopo la copia: identiche — {[el[r]['stato'] for r in ('2025/250403_Giacosa 35', '2025/250404_Nuova', '2025/250405_Arch .tzst')]}")
 finally:
     srv.terminate()
     srv.wait()

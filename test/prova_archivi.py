@@ -76,6 +76,10 @@ fai_zip(os.path.join(W, "2024", "240101_Zip.zip"), [
 fai_zip(os.path.join(W, "2024", "240102_Sciolti.zip"), [("a.jpg", R(1000)), ("b.jpg", R(1000))], ut=False)
 fai_zip(os.path.join(W, "2022", "221231_marcochiara.zip"), [("marcochiara/x.RAF", R(5000))])
 fai_zip(os.path.join(W, "23-25_Lungo.zip"), [("23-25_Lungo/y.RAF", R(5000))])
+# nomi con spazio o punto finale: si espandono puliti; una cartella sporca già presente blocca
+fai_zip(os.path.join(W, "2022", "220101_Spazio .zip"), [("220101_Spazio /a.jpg.", R(3000))])
+fai_zip(os.path.join(W, "2022", "220102_Sporca.zip"), [("220102_Sporca/a.jpg", R(3000))])
+scrivi(os.path.join(W, "2022", "220102_Sporca ", "a.jpg"), R(3000))
 # .tzst
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
@@ -168,7 +172,7 @@ try:
     el = cerca()
     attesi = {"2024/240101_Zip.zip", "2024/240102_Sciolti.zip", "2022/221231_marcochiara.zip", "23-25_Lungo.zip",
               "2025/250101_Tz.tzst", "2024/240103_Rotto.zip", "2023/230101_Doppio.zip", "2023/230102_DoppioDiverso.zip",
-              "2026/260101_Grande.zip"}
+              "2026/260101_Grande.zip", "2022/220101_Spazio .zip", "2022/220102_Sporca.zip"}
     controlla(set(el) == attesi, f"archivi trovati: tutti e soli quelli di sessione ({sorted(set(el) ^ attesi)})")
     z = el["2024/240101_Zip.zip"]
     controlla(z["stato"] == "pronto" and z["n_file"] == 2 and z["dest"] == "2024/240101_Zip" and z["esclusi_macos"] == 3,
@@ -176,6 +180,9 @@ try:
     m = el["2022/221231_marcochiara.zip"]
     controlla(m["dest"] == "2022/221231_marcochiara" and any("marcochiara" in a for a in m["avvisi"]), "marcochiara: cartella rinominata come l'archivio, con avviso")
     controlla(el["2023/230101_Doppio.zip"]["stato"] == "doppio", "230101_Doppio: cartella già presente")
+    controlla(el["2022/220101_Spazio .zip"]["dest"] == "2022/220101_Spazio", "220101_Spazio: destinazione senza lo spazio finale")
+    controlla(el["2022/220102_Sporca.zip"]["stato"] == "errore" and "spazio" in el["2022/220102_Sporca.zip"]["avvisi"][0],
+              "220102_Sporca: c'è già la cartella con lo spazio finale, errore")
     controlla(el["2024/240103_Rotto.zip"]["stato"] == "pronto", "240103_Rotto: l'indice si legge (il danno si scopre estraendo)")
     controlla(api("/api/archivi")["avanzi"] == [".gigio-espansione-abcdef123456"], "avanzo di un'espansione interrotta segnalato")
     api("/api/ricomincia", {})
@@ -208,6 +215,7 @@ try:
     controlla(open(p, "rb").read() == a_raf and abs(os.path.getmtime(p) - MT) < 1, "240101_Zip: contenuto e data giusti")
     controlla(sorted(os.listdir(os.path.join(W, "2024", "240102_Sciolti"))) == ["a.jpg", "b.jpg"], "240102_Sciolti: file nella cartella con il nome dell'archivio")
     controlla(os.listdir(os.path.join(W, "2022", "221231_marcochiara")) == ["x.RAF"], "marcochiara: contenuto in 221231_marcochiara")
+    controlla(albero(os.path.join(W, "2022", "220101_Spazio")) == {"a.jpg"}, "220101_Spazio: espanso con i nomi puliti")
     controlla(albero(os.path.join(W, "2025", "250101_Tz")) == {"Capture/", "Capture/t.RAF"}, ".tzst espanso, niente macOS")
     controlla(es["2024/240103_Rotto.zip"]["esito"] == "errore" and os.path.isfile(os.path.join(W, "2024", "240103_Rotto.zip"))
               and not os.path.exists(os.path.join(W, "2024", "240103_Rotto")), "240103_Rotto: errore, archivio al suo posto, niente cartella")
@@ -227,11 +235,11 @@ try:
         with open(os.path.join(T, "server", rel), "rb") as f:
             if hashlib.blake2b(f.read()).hexdigest() != h:
                 sbagliati.append(rel)
-    controlla(len(righe) == 2 + 2 + 1 + 1 + 1 + 30 and not sbagliati, f"manifest: {len(righe)} righe, tutte giuste {sbagliati[:3]}")
+    controlla(len(righe) == 2 + 2 + 1 + 1 + 1 + 1 + 30 and not sbagliati, f"manifest: {len(righe)} righe, tutte giuste {sbagliati[:3]}")
     canc = [l.split("\t")[0] for x in os.listdir(os.path.join(DATI, "manifest")) if x.endswith(".eliminati") for l in open(os.path.join(DATI, "manifest", x))]
-    controlla(len(canc) == 7 and "documenti/1_wip/2023/230101_Doppio.zip" in canc, f"elenco degli archivi cancellati: {len(canc)}")
+    controlla(len(canc) == 8 and "documenti/1_wip/2023/230101_Doppio.zip" in canc, f"elenco degli archivi cancellati: {len(canc)}")
     el = cerca()
-    controlla(set(el) == {"2024/240103_Rotto.zip", "2023/230102_DoppioDiverso.zip"}, f"nuova ricerca: restano solo i due da guardare ({sorted(el)})")
+    controlla(set(el) == {"2024/240103_Rotto.zip", "2023/230102_DoppioDiverso.zip", "2022/220102_Sporca.zip"}, f"nuova ricerca: restano solo i tre da guardare ({sorted(el)})")
 finally:
     srv.terminate()
     srv.wait()

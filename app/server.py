@@ -23,7 +23,7 @@ MOTORE = Motore(
     os.environ.get("DATI", "/data"),
 )
 LIMITE_LISTA = 300
-LISTE = ("nuovi", "cambiati", "piu_piccoli", "recenti_server", "solo_server")
+LISTE = ("nuovi", "cambiati", "piu_piccoli", "recenti_server", "solo_server", "da_rinominare")
 
 
 def leggera(analisi):

@@ -473,6 +473,7 @@ function cosaCambia(e) {
   if (e.n_recenti_server) p.push(`<span style="color:var(--errore)">${num(e.n_recenti_server)} più recenti sul server</span>`);
   if (e.n_solo_server) p.push(`<span style="color:var(--errore)">${num(e.n_solo_server)} solo sul server (${byte(e.byte_solo_server || 0)}), da eliminare</span>`);
   if (e.uguali_contenuto) p.push(`${num(e.uguali_contenuto)} uguali ma con data diversa`);
+  if (e.n_da_rinominare) p.push(`${num(e.n_da_rinominare)} ${e.n_da_rinominare === 1 ? "nome da sistemare" : "nomi da sistemare"} sul server`);
   if (!p.length) p.push(`${num(e.uguali)} file uguali`);
   return p.join(" · ");
 }
@@ -532,8 +533,9 @@ async function apriDettaglio(tr) {
   h += blocco("Di questi, più piccoli sull'SSD che sul server (versione alleggerita?)", l.piu_piccoli);
   h += blocco("File più recenti sul server (conflitto)", l.recenti_server);
   h += blocco(`<span style="color:var(--errore)">File che ci sono solo sul server: con la spunta li elimino, dopo la copia verificata (${byte(e.byte_solo_server || 0)})</span>`, l.solo_server);
+  h += blocco("Nomi da sistemare sul server (spazio o punto finale, accenti di macOS): con la spunta li rinomino", l.da_rinominare || []);
   if (e.simili.length) h += `<div class="piccolo">Sessioni con la stessa data sul server: ${e.simili.map(esc).join(", ")}</div>`;
-  if (!l.nuovi.length && !l.cambiati.length && !l.recenti_server.length && !l.solo_server.length) h += '<div class="piccolo">Nessuna differenza.</div>';
+  if (!l.nuovi.length && !l.cambiati.length && !l.recenti_server.length && !l.solo_server.length && !(l.da_rinominare || []).length) h += '<div class="piccolo">Nessuna differenza.</div>';
   cella.innerHTML = h;
 }
 function aggiornaFondo() {
