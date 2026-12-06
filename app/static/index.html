@@ -395,12 +395,16 @@ function disegnaLavoro(st) {
   $("lav-titolo").textContent = analisi ? `Sto analizzando ${st.sorgente}` : `Sto copiando ${st.sorgente} → ${st.destinazione}`;
   $("lav-lead").innerHTML = analisi
     ? "Prima guardo quali sessioni dell'SSD ci sono già sul server. Solo quelle le leggo e le confronto, più d'una alla volta; quelle nuove non serve leggerle adesso: si leggono una volta sola durante la copia. Solo lettura: non scrivo niente."
-    : "Ogni file si scrive con un nome temporaneo, si rilegge dal disco e si confronta con l'originale: solo se è identico prende il suo nome definitivo. Se salta la corrente o si scollega l'SSD, quello che è già a posto resta a posto e alla ripresa si continua da lì.";
+    : "Ogni file si scrive con un nome temporaneo, si rilegge e si confronta con l'originale. I file verificati vengono scritti sui dischi a gruppi, e solo dopo prendono il loro nome definitivo. Se salta la corrente o si scollega l'SSD, quello che è già a posto resta a posto e alla ripresa si continua da lì.";
   const p = s.totale ? Math.min(100, (100 * s.fatti) / s.totale) : 0;
   $("lav-perc").textContent = (p < 10 ? p.toFixed(1) : Math.floor(p)) + "%";
   $("lav-barra").style.width = p + "%";
-  $("lav-byte").textContent = s.totale ? `${byte(Math.min(s.fatti, s.totale))} di ${byte(s.totale)}` : "";
-  $("lav-vel").textContent = s.velocita ? byte(s.velocita) + "/s" : "—";
+  // in copia il "lavoro" conta letture dall'SSD + riletture di verifica: si mostrano invece i dati sul server
+  const dati = !analisi && s.da_scrivere && s.totale;
+  $("lav-byte").textContent = dati ? `${byte(s.scritti || 0)} scritti e verificati di ~${byte(s.da_scrivere)}`
+    : s.totale ? `${byte(Math.min(s.fatti, s.totale))} di ${byte(s.totale)}` : "";
+  const vel = dati ? (s.velocita * s.da_scrivere) / s.totale : s.velocita;
+  $("lav-vel").textContent = vel ? (dati ? "~" : "") + byte(vel) + "/s" : "—";
   $("lav-trasc").textContent = durata(s.trascorso);
   $("lav-eta").textContent = s.eta != null && s.fatti > 0 ? durata(s.eta) : "calcolo…";
   $("lav-corrente").textContent = s.corrente || "";

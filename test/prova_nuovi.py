@@ -11,7 +11,9 @@ Casi:
 - archivio che c'è già sul server: si legge per intero e risulta identico;
 - sostituzione: una sessione spuntata che c'è già sul server diventa uguale a quella dell'SSD
   (file in più eliminati, cartelle rimaste vuote tolte, elenco degli eliminati accanto al manifest),
-  salvo i file cambiati sul server dopo l'analisi; una sessione solo pulita sull'SSD risulta aggiornata.
+  salvo i file cambiati sul server dopo l'analisi; una sessione solo pulita sull'SSD risulta aggiornata;
+- scritture forzate a gruppi (qui gruppi da 3 file) e Interrompi a metà di una cartella e di un archivio:
+  i file già verificati restano (cartella) o si riusano (archivio), niente file a metà, la ripresa completa tutto.
 """
 import hashlib
 import io
@@ -100,7 +102,8 @@ scrivi(os.path.join(SRV, "2024", "240101_Cartella", "a.RAF"), dati_c, T0 + 86400
 os.makedirs(DATI)
 
 env = dict(os.environ, SORGENTE=os.path.join(T, "ssd"), DESTINAZIONE=os.path.join(T, "server"), DATI=DATI,
-           PORTA=str(PORTA), PARALLELI_ANALISI="3", PARALLELI_COPIA="2")
+           PORTA=str(PORTA), PARALLELI_ANALISI="3", PARALLELI_COPIA="2",
+           GRUPPO_FILE="3", RALLENTA=os.environ.get("RALLENTA_PROVA", "0.02"))
 srv = subprocess.Popen([sys.executable, "-I", "server.py"], cwd=APP, env=env,
                        stdout=open(os.path.join(T, "server.log"), "w"), stderr=subprocess.STDOUT)
 
@@ -256,6 +259,52 @@ try:
     controlla(el["2024/240201_Rifatta"]["stato"] == "identica", "240201_Rifatta ora identica")
     b = el["2025/250401_Pulita.tzst"]
     controlla(b["stato"] == "aggiornata" and b["n_solo_server"] == 1, "250401_Pulita: resta solo c.RAF da decidere")
+
+    print("== 7. Interrompi a metà, poi ripresa")
+    L_ssd = os.path.join(SSD, "2024", "240301_Lunga")
+    for k in range(40):
+        scrivi(os.path.join(L_ssd, "Capture", f"f{k:02d}.RAF"), R(1 << 20))
+    archivio(os.path.join(SSD, "2025", "250501_LungoArch.tzst"),
+             [("250501_LungoArch", None)] + [(f"250501_LungoArch/Capture/g{k:02d}.RAF", R(1 << 20)) for k in range(40)])
+    el, log = analizza()
+    api("/api/copia", {"scelte": {"2024/240301_Lunga": {}, "2025/250501_LungoArch.tzst": {}}})
+    for _ in range(600):
+        st = api("/api/stato")["stato"]
+        if st.get("scritti", 0) >= 8 << 20:
+            break
+        time.sleep(0.05)
+    api("/api/interrompi", {})
+    aspetta("fine")
+    es = {x["rel"]: x for x in api("/api/risultato")["esiti"]}
+    L_srv, A_srv2 = os.path.join(SRV, "2024", "240301_Lunga"), os.path.join(SRV, "2025", "250501_LungoArch")
+    finali = [f for f in os.listdir(os.path.join(L_srv, "Capture"))] if os.path.isdir(os.path.join(L_srv, "Capture")) else []
+    controlla(es["2024/240301_Lunga"]["esito"] == "interrotta" and 0 < len([f for f in finali if f.endswith(".RAF")]) < 40,
+              f"240301_Lunga: interrotta a metà, {len(finali)} file al loro posto")
+    controlla(all(open(os.path.join(L_srv, "Capture", f), "rb").read() == open(os.path.join(L_ssd, "Capture", f), "rb").read()
+                  for f in finali if f.endswith(".RAF")), "240301_Lunga: i file al loro posto sono identici all'SSD")
+    tmp_l = [f for f in finali if f.startswith(".gi")]
+    controlla(not tmp_l, f"240301_Lunga: niente file temporanei {tmp_l}")
+    pronti = [x for x in os.listdir(os.path.join(A_srv2, "Capture"))] if os.path.isdir(os.path.join(A_srv2, "Capture")) else []
+    controlla(es["2025/250501_LungoArch.tzst"]["esito"] == "interrotta", "250501_LungoArch: interrotta")
+    print(f"   (archivio: {len(pronti)} file temporanei verificati tenuti per la ripresa)")
+    el, log = analizza()
+    controlla(el["2024/240301_Lunga"]["stato"] == "da_completare", "240301_Lunga: da completare")
+    controlla(el["2025/250501_LungoArch.tzst"]["stato"] == "da_completare", "250501_LungoArch: da completare")
+    n0 = api("/api/stato")["stato"]["log"][-1]["n"]
+    es = copia(["2024/240301_Lunga", "2025/250501_LungoArch.tzst"])
+    log = [r["s"] for r in api("/api/stato")["stato"]["log"] if r["n"] > n0]
+    controlla(all(x["esito"] == "ok" for x in es.values()), "ripresa: tutte e due ok")
+    if pronti:
+        controlla(any("erano già scritti e verificati" in x for x in log), "250501_LungoArch: file già verificati riusati, non riscritti")
+    for ssd_d, srv_d in ((L_ssd, L_srv), (os.path.join(SSD, "2025", "250501_LungoArch.tzst"), A_srv2)):
+        if os.path.isdir(ssd_d):
+            fa, _ = albero(ssd_d)
+        else:
+            fa = {f"Capture/g{k:02d}.RAF" for k in range(40)}
+        fb, _ = albero(srv_d)
+        controlla(fa == fb, f"{os.path.basename(srv_d)}: sul server tutti e soli i 40 file ({len(fb)})")
+    el, log = analizza()
+    controlla(el["2024/240301_Lunga"]["stato"] == "identica" and el["2025/250501_LungoArch.tzst"]["stato"] == "identica", "dopo la ripresa: identiche")
 finally:
     srv.terminate()
     srv.wait()

@@ -42,6 +42,11 @@ MARCATORE = ".gigio-ingest-incompleta"  # nella cartella di una sessione mentre 
 SUFF_OLD = ".gigio-ingest-old"
 # stati di una sessione che c'è già sul server: con la spunta, quella dell'SSD la sostituisce del tutto
 SOSTITUZIONE = ("aggiornata", "conflitto", "da_completare")
+# Scritture forzate sul disco a gruppi: un fsync per ogni file costava più della metà del tempo
+# (dischi meccanici con parità). I file si scrivono e si verificano, poi un sync per tutto il gruppo,
+# e solo dopo il giornale li segna come verificati e prendono il loro nome.
+GRUPPO_BYTE = int(os.environ.get("GRUPPO_MB", "512")) * 1024 * 1024
+GRUPPO_FILE = int(os.environ.get("GRUPPO_FILE", "400"))
 RE_ARCHIVIO = re.compile(r"(?:\.tar\.zst|\.tar\.zstd|\.tzst)+$", re.I)
 RE_ALTRI_ARCHIVI = re.compile(r"\.(zip|rar|7z|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$", re.I)
 RE_ANNO = re.compile(r"\d{4}")
@@ -85,6 +90,13 @@ def durata(s):
     if s >= 60:
         return f"{s // 60} min {s % 60:02d} s"
     return f"{s} s"
+
+
+def scrivi_sul_disco():
+    """Tutto quello che è ancora in RAM va sui dischi. Due volte: sulle share di Unraid (FUSE) il
+    primo giro può passare dati al filesystem del disco dopo averlo già sincronizzato."""
+    os.sync()
+    os.sync()
 
 
 def dimentica_cache(fd):
@@ -318,6 +330,8 @@ class Stato:
         self.sotto = ""
         self.fatti = 0
         self.totale = 0
+        self.scritti = 0  # copia: byte di file arrivati al loro posto, verificati
+        self.da_scrivere = 0
         self.inizio = None
         self.campioni = deque(maxlen=120)
         self.annulla = False
@@ -364,6 +378,7 @@ class Stato:
             return {
                 "fase": self.fase, "titolo": self.titolo, "corrente": self.corrente,
                 "sotto": self.sotto, "fatti": self.fatti, "totale": self.totale,
+                "scritti": self.scritti, "da_scrivere": self.da_scrivere,
                 "velocita": v, "trascorso": trascorso,
                 "eta": (rimasti / v) if v > 0 else None,
                 "log": [{"n": r[0], "t": r[1], "l": r[2], "s": r[3]} for r in righe[-2000:]],
@@ -571,6 +586,7 @@ class Motore:
         s = self.stato
         with s.lock:
             s.fase, s.titolo, s.totale, s.fatti = fase, titolo, totale, 0
+            s.scritti = s.da_scrivere = 0
             s.inizio = time.time()
             s.campioni.clear()
             s.corrente = s.sotto = ""
@@ -1191,6 +1207,7 @@ class Motore:
             scritti = e["byte_da_scrivere"] + (sum(self._interno[e["rel"]]["src"][r][0] for r in e["recenti_server"]) if e["stato"] == "conflitto" else 0)
             totale += (e["dim_sorgente"] if e["forma"] == "archivio" else scritti) + scritti
         self._inizia_fase("copia", f"Copia da {self.src_rel}", totale)
+        s.da_scrivere = sum(e["byte_da_scrivere"] for e, _ in lista)
         s.log(f"Inizio la copia: {len(lista)} sessioni. Ogni file si scrive con un nome temporaneo, si rilegge dal disco "
               f"e si confronta l'hash; solo allora prende il suo nome definitivo. Se salta la corrente o si scollega l'SSD, "
               f"quello che è già a posto resta a posto e alla ripresa si continua da lì.")
@@ -1282,6 +1299,7 @@ class Motore:
         if not raggiungibile(self.dst_dir):
             raise ErroreIngest(f"la cartella di arrivo {self.dst_rel} non è raggiungibile")
         create, staged = [], []
+        in_attesa, gruppo, da_confermare = [], [0], []  # scritti e verificati, in attesa del sync del gruppo
         rimandata = bool(e.get("lettura_rimandata"))  # archivio nuovo: il contenuto si scopre adesso
         indice_file, indice_cartelle = {}, set()
         marcatore = os.path.join(dest_dir, MARCATORE) if e["forma"] != "file" else None
@@ -1342,9 +1360,7 @@ class Motore:
                     if conta:
                         s.avanza(len(b))
                     self._controlla()
-                out.flush()
-                os.fsync(out.fileno())
-                dimentica_cache(out.fileno())
+                out.flush()  # il sync arriva per tutto il gruppo, prima che il giornale segni il file come verificato
             if letti != dim:
                 raise ErroreIngest(f"{r}: letti {letti} byte invece di {dim} (il file è cambiato dopo l'analisi?)")
             os.chmod(tmp, 0o666)
@@ -1355,9 +1371,29 @@ class Motore:
             t_ver[0] += time.time() - tv
             if h2 != hd:
                 raise ErroreIngest(f"{r}: l'hash riletto non corrisponde (scritto {hd[:16]}…, riletto {h2[:16]}…)")
-            giornale.scrivi(t="ok", tmp=tmp, fin=fin, size=dim, mtime=mtime, hash=hd, archivio=archivio_id,
-                            manifest=manifest_p, voce=voce_manifest(r))
+            in_attesa.append(dict(t="ok", tmp=tmp, fin=fin, size=dim, mtime=mtime, hash=hd, archivio=archivio_id,
+                                  manifest=manifest_p, voce=voce_manifest(r)))
+            gruppo[0] += dim
             return tmp, fin, hd
+
+        def gruppo_pieno():
+            return gruppo[0] >= GRUPPO_BYTE or len(in_attesa) >= GRUPPO_FILE
+
+        def consolida():
+            """Un solo sync per tutti i file scritti e verificati del gruppo; poi il giornale li segna come pronti."""
+            if not in_attesa:
+                return
+            scrivi_sul_disco()
+            for rec in in_attesa:
+                giornale.scrivi(**rec)
+            in_attesa.clear()
+            gruppo[0] = 0
+
+        def conferma_cartella():
+            consolida()
+            for x in da_confermare:
+                definitivo(*x)
+            da_confermare.clear()
 
         def definitivo(tmp, fin, h, r, dim):
             """Il file verificato prende il suo nome. Il giornale permette di finire il lavoro dopo un blackout."""
@@ -1377,6 +1413,8 @@ class Motore:
                 pass
             fatti["file"] += 1
             fatti["byte"] += dim
+            with s.lock:
+                s.scritti += dim
             self.riprendibili.pop(fin, None)
             s.log(f"  {'sostituito' if vecchio else 'scritto'} e verificato: {r} ({mb(dim)})")
 
@@ -1460,12 +1498,15 @@ class Motore:
                             riusati += 1
                             continue
                         staged.append((*scrivi(tf.extractfile(m), r, m.size, float(m.mtime), False), r, m.size))
+                        if gruppo_pieno():
+                            consolida()  # così, se si interrompe, i file già scritti restano riusabili
                     flusso.svuota()  # il checksum zstd di tutto l'archivio
                 s.log("  archivio letto fino in fondo: checksum zstd corretto"
                       + (f"; {riusati} file erano già scritti e verificati da una copia precedente" if riusati else ""))
                 mancanti = set() if rimandata else da_scrivere - {x[3] for x in staged}
                 if mancanti:
                     raise ErroreIngest(f"{len(mancanti)} file attesi non trovati nell'archivio, es. {sorted(mancanti)[:3]}")
+                consolida()
                 for x in staged:
                     definitivo(*x)
                 staged.clear()
@@ -1478,8 +1519,10 @@ class Motore:
                     if st.st_size != dim:
                         raise ErroreIngest(f"{r}: sull'SSD è cambiato dopo l'analisi")
                     with open(p, "rb") as f:
-                        tmp, fin, h = scrivi(f, r, dim, st.st_mtime, True)
-                    definitivo(tmp, fin, h, r, dim)
+                        da_confermare.append((*scrivi(f, r, dim, st.st_mtime, True), r, dim))
+                    if gruppo_pieno():
+                        conferma_cartella()
+                conferma_cartella()
 
             # sessione che c'era già: la versione dell'SSD sostituisce del tutto quella del server.
             # Solo adesso, con tutti i file nuovi e cambiati scritti e verificati, si tolgono quelli in più.
@@ -1501,6 +1544,18 @@ class Motore:
                     "t_scrittura": time.time() - t0 - t_ver[0], "t_verifica": t_ver[0]}
         except BaseException as ex:
             dati_rovinati = isinstance(ex, ErroreIngest)
+            # I file già scritti e verificati non si buttano: per una cartella ogni file vale da sé, per un
+            # archivio solo se l'archivio non è rovinato (Interrompi, SSD scollegato)
+            if e["forma"] == "archivio" and dati_rovinati:
+                in_attesa.clear()
+            else:
+                try:
+                    if e["forma"] == "archivio":
+                        consolida()
+                    else:
+                        conferma_cartella()
+                except Exception:
+                    pass  # ci pensa il ripristino: quello che non è segnato come verificato si toglie
             if rimandata and dati_rovinati:
                 # archivio nuovo che non si è lasciato copiare: alla prossima analisi si legge per intero,
                 # così il problema compare già nel riepilogo

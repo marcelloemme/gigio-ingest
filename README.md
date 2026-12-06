@@ -24,8 +24,9 @@ Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture 
 - **Cache degli archivi:** l'elenco dei file di ogni archivio letto si conserva in `/data/indici`. Finché nome del disco, percorso, dimensione e data non cambiano, l'archivio non si rilegge: un progetto rimasto uguale risulta "identico" in pochi secondi anche dopo mesi. Con **"Rileggi tutti gli archivi"** l'analisi ignora la cache e ricontrolla il checksum di ogni archivio: serve a scoprire un archivio rovinato sull'SSD senza che data e dimensione siano cambiate. Un archivio trovato rovinato esce dalla cache.
 - **Ogni file:**
   1. si scrive con un nome temporaneo nascosto, calcolando l'hash BLAKE2b;
-  2. si sincronizza sul disco, si rilegge e si confronta;
-  3. solo se è identico prende il suo nome definitivo.
+  2. si rilegge e si confronta;
+  3. i file verificati si scrivono sui dischi a gruppi, con un solo sync per gruppo (default 512 MB o 400 file, variabili `GRUPPO_MB` e `GRUPPO_FILE`). Un `fsync` per ogni file costava più della metà del tempo, su dischi meccanici con parità;
+  4. solo dopo il sync il giornale li segna come verificati e prendono il loro nome definitivo.
 - **Un file da sostituire** si mette prima da parte e si cancella solo dopo. Sulle share di Unraid rinominare sopra un file che sta su un altro disco lascerebbe un doppione.
 - **Blackout, SSD scollegato, Interrompi:**
   - un giornale delle operazioni, sincronizzato a ogni passo, permette al riavvio di finire o annullare quello che era a metà;
@@ -63,7 +64,7 @@ Gli aggiornamenti arrivano dal normale pulsante di aggiornamento della scheda Do
   - file di macOS.
 - `test/prova_interruzioni.sh`: blackout simulati (`kill -9`) a metà di una cartella e di un archivio, poi SSD scollegato durante la copia; ripresa e controllo finale con `diff -r` e `b2sum -c`. Gira su macOS con `gtar`, `zstd` e `gb2sum` di Homebrew.
 - `test/prova_ripristino.py`: blackout in ognuno dei momenti in cui un file viene sostituito. Gira anche nelle prove automatiche di GitHub.
-- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash, sostituzione completa di una sessione già sul server. Crea i dati da sola, gira anche nelle prove automatiche.
+- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash, sostituzione completa di una sessione già sul server, scritture a gruppi con Interrompi a metà di una cartella e di un archivio. Crea i dati da sola, gira anche nelle prove automatiche.
 
 In locale, senza Docker:
 
