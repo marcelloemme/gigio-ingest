@@ -40,6 +40,8 @@ RAPPORTO_ARCHIVI = 1.6  # espanso / compresso, per le stime finché non c'è una
 SUFF_TMP = ".gigio-ingest-tmp"
 MARCATORE = ".gigio-ingest-incompleta"  # nella cartella di una sessione mentre la copia non è finita
 SUFF_OLD = ".gigio-ingest-old"
+# stati di una sessione che c'è già sul server: con la spunta, quella dell'SSD la sostituisce del tutto
+SOSTITUZIONE = ("aggiornata", "conflitto", "da_completare")
 RE_ARCHIVIO = re.compile(r"(?:\.tar\.zst|\.tar\.zstd|\.tzst)+$", re.I)
 RE_ALTRI_ARCHIVI = re.compile(r"\.(zip|rar|7z|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$", re.I)
 RE_ANNO = re.compile(r"\d{4}")
@@ -896,11 +898,12 @@ class Motore:
             el["stato"] = "conflitto"
         elif incompleta:
             el["stato"] = "da_completare"
-        elif el["nuovi"] or el["cambiati"]:
-            el["stato"] = "aggiornata"
+        elif el["nuovi"] or el["cambiati"] or el["solo_server"]:
+            el["stato"] = "aggiornata"  # anche solo pulita sull'SSD: con la spunta il server diventa uguale
         else:
             el["stato"] = "identica"
         el["byte_da_scrivere"] = sum(src[r][0] for r in el["nuovi"] + el["cambiati"])
+        el["byte_solo_server"] = sum(dst[r][0] for r in el["solo_server"])
         if el.get("lettura_rimandata"):
             # contenuto ancora da leggere: dimensione stimata dal rapporto di compressione degli archivi già copiati
             el["stimato"] = True
@@ -915,9 +918,10 @@ class Motore:
             if el["piu_piccoli"]:
                 parti.append(f"{len(el['piu_piccoli'])} file sono più piccoli che sul server")
             if el["solo_server"]:
-                parti.append(f"{len(el['solo_server'])} file ci sono solo sul server")
-            el["avvisi"].append("la versione dell'SSD potrebbe essere alleggerita o diversa: " + " e ".join(parti)
-                                + ". Non la spunto da sola: guarda l'elenco dei file prima di decidere")
+                parti.append(f"{len(el['solo_server'])} file ({mb(el['byte_solo_server'])}) ci sono solo sul server")
+            el["avvisi"].append("versione dell'SSD alleggerita o riorganizzata: " + " e ".join(parti)
+                                + ". Se la spunti, la sessione sul server diventa uguale a quella dell'SSD: i file più grandi"
+                                " vengono sovrascritti e quelli che ci sono solo sul server eliminati. Non la spunto da sola")
         self._interno[rel] = interno
         s.log(self._frase_voce(el), "ok" if el["stato"] in ("identica",) else "info")
         return el
@@ -1068,6 +1072,35 @@ class Motore:
         s.log(f"{rel}: archivio letto in {durata(dt)} ({mb(e.stat().st_size / max(dt, 0.001))}/s), checksum zstd corretto, {len(nf)} file")
         return {k: (v[0], v[1], None) for k, v in nf.items()}, set(nc), cima, nh
 
+    def _elimina_solo_server(self, e, it, manifest_p, voce_manifest, fatti):
+        """File che ci sono solo sul server: si eliminano, salvo quelli cambiati dopo l'analisi.
+        L'elenco resta accanto al manifest (…eliminati) e nel log."""
+        s = self.stato
+        fatti.setdefault("eliminati", 0)
+        fatti.setdefault("byte_eliminati", 0)
+        elenco = manifest_p[:-3] + ".eliminati" if manifest_p.endswith(".b2") else manifest_p + ".eliminati"
+        s.log(f"  la versione dell'SSD sostituisce quella del server: elimino {len(e['solo_server'])} file che sull'SSD non ci sono", "avviso")
+        for r in e["solo_server"]:
+            self._controlla()
+            dim, mt, p = it["dst"][r]
+            try:
+                st = os.stat(p)
+            except FileNotFoundError:
+                continue
+            if st.st_size != dim or abs(st.st_mtime - mt) > 0.001:
+                s.log(f"  NON elimino {r}: sul server è cambiato dopo l'analisi", "avviso")
+                continue
+            with self._lock_manifest:
+                with open(elenco, "a", encoding="utf-8") as f:
+                    f.write(f"{voce_manifest(r)}\t{dim}\t{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.unlink(p)
+            fatti["eliminati"] += 1
+            fatti["byte_eliminati"] += dim
+            s.log(f"  eliminato (c'era solo sul server) {r} ({mb(dim)})", "avviso")
+        return fatti["eliminati"]
+
     def _salva_indice(self, chiave, rel, cima, file, cartelle, dim_compresso):
         """Dopo la copia di un archivio nuovo: il suo elenco va nella cache, così alla prossima analisi
         risulta «identico» senza rileggerlo. Aggiorna anche il rapporto di compressione per le stime."""
@@ -1128,7 +1161,9 @@ class Motore:
 
     # ---------- copia ----------
     def avvia_copia(self, scelte):
-        """scelte: {rel: {"elimina_solo_server": bool}}; si copiano solo voci analizzate e selezionabili."""
+        """scelte: {rel: {}}; si copiano solo voci analizzate e selezionabili.
+        Una sessione che c'è già sul server, se spuntata, viene sostituita del tutto da quella dell'SSD:
+        dopo la copia verificata si eliminano i file che ci sono solo sul server."""
         if not self.analisi:
             raise ErroreIngest("prima serve un'analisi")
         el = {e["rel"]: e for e in self.analisi["elementi"]}
@@ -1446,20 +1481,23 @@ class Motore:
                         tmp, fin, h = scrivi(f, r, dim, st.st_mtime, True)
                     definitivo(tmp, fin, h, r, dim)
 
-            # file solo sul server: si cancellano solo se è stato chiesto per questa sessione
-            eliminati = 0
-            if opz.get("elimina_solo_server") and e["solo_server"]:
-                for r in e["solo_server"]:
-                    p = it["dst"][r][2]
-                    if os.path.isfile(p):
-                        os.unlink(p)
-                        eliminati += 1
-                        s.log(f"  eliminato (c'era solo sul server) {r}", "avviso")
+            # sessione che c'era già: la versione dell'SSD sostituisce del tutto quella del server.
+            # Solo adesso, con tutti i file nuovi e cambiati scritti e verificati, si tolgono quelli in più.
+            eliminati = tolte = 0
+            if e["stato"] in SOSTITUZIONE and e["solo_server"]:
+                eliminati = self._elimina_solo_server(e, it, manifest_p, voce_manifest, fatti)
+            if e["stato"] in SOSTITUZIONE and e["forma"] != "file":
+                tenere = set(it["src_dirs"])
+                for r in src:
+                    parti = r.split("/")[:-1]
+                    tenere.update("/".join(parti[:k]) for k in range(1, len(parti) + 1))
+                tolte = togli_cartelle_in_piu(dest_dir, tenere)
             if marcatore and os.path.exists(marcatore):
                 os.unlink(marcatore)
             s.log(f"[{i}/{n}] {rel}: fatto — {fatti['file']} file scritti e verificati ({mb(fatti['byte'])})"
-                  + (f", {eliminati} file eliminati" if eliminati else ""), "ok")
-            return {"file": fatti["file"], "byte": fatti["byte"], "eliminati": eliminati,
+                  + (f", {eliminati} file eliminati ({mb(fatti['byte_eliminati'])})" if eliminati else "")
+                  + (f", {tolte} cartelle tolte" if tolte else ""), "ok")
+            return {"file": fatti["file"], "byte": fatti["byte"], "eliminati": eliminati, "cartelle_tolte": tolte,
                     "t_scrittura": time.time() - t0 - t_ver[0], "t_verifica": t_ver[0]}
         except BaseException as ex:
             dati_rovinati = isinstance(ex, ErroreIngest)
@@ -1476,7 +1514,7 @@ class Motore:
                 staged.clear()
             elif staged:
                 s.log(f"  {len(staged)} file già scritti e verificati restano pronti: alla ripresa non si riscrivono", "avviso")
-            if not fatti["file"] and not staged and marcatore:
+            if not fatti["file"] and not fatti.get("eliminati") and not staged and marcatore:
                 # non è cambiato niente: si torna esattamente a com'era prima
                 try:
                     os.unlink(marcatore)
@@ -1489,6 +1527,29 @@ class Motore:
                         except OSError:
                             pass
             raise
+
+
+def togli_cartelle_in_piu(radice, tenere):
+    """Dal basso verso l'alto: toglie le cartelle che sull'SSD non ci sono e che sono vuote
+    (o contengono solo roba di macOS). Le altre restano. Ritorna quante ne ha tolte."""
+    tolte = 0
+    for d, _, _ in os.walk(radice, topdown=False):
+        if d == radice:
+            continue
+        if nfc(os.path.relpath(d, radice)).replace(os.sep, "/") in tenere:
+            continue
+        try:
+            with os.scandir(d) as it:
+                voci = list(it)
+            if any(v.is_dir(follow_symlinks=False) or not da_escludere(v.name) for v in voci):
+                continue
+            for v in voci:
+                os.unlink(v.path)
+            os.rmdir(d)
+            tolte += 1
+        except OSError:
+            pass
+    return tolte
 
 
 def _salva_indice_su_file(pc, dati):

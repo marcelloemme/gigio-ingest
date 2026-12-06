@@ -33,7 +33,7 @@ Pensato per un archivio fotografico organizzato a sessioni (per esempio Capture 
   - per gli archivi, i file già scritti e verificati non si riscrivono.
 - **Nomi:** convertiti in Unicode NFC (macOS scrive gli accenti in NFD). `._*`, `.DS_Store`, `__MACOSX` e simili non si copiano.
 - **Permessi:** file `666` e cartelle `777`, proprietario `nobody:users`, come il resto delle share di Unraid.
-- **File presenti solo sul server:** non si toccano. C'è un'opzione esplicita, sessione per sessione, per eliminarli.
+- **Sessioni che ci sono già sul server (aggiornate, conflitti, copie da completare):** la versione dell'SSD è quella buona. Se la sessione è spuntata, sul server diventa uguale a quella dell'SSD. Prima si scrivono e si verificano i file nuovi e cambiati; poi si eliminano i file che ci sono solo sul server, tranne quelli cambiati dopo l'analisi, e si tolgono le cartelle rimaste vuote. L'elenco dei file eliminati finisce accanto al manifest (`manifest/…eliminati`). Una sessione con file più piccoli sull'SSD o con file da eliminare è segnata «da controllare» e non viene spuntata da sola.
 - **Nessun accesso a `/mnt/diskX` o `/mnt/cache`:** il container vede solo le user share, quindi non può mescolare share e dischi nella stessa copia (un problema noto di Unraid).
 - **Manifest** in formato `b2sum` per ogni copia, da verificare in seguito con `b2sum -c`.
 
@@ -63,7 +63,7 @@ Gli aggiornamenti arrivano dal normale pulsante di aggiornamento della scheda Do
   - file di macOS.
 - `test/prova_interruzioni.sh`: blackout simulati (`kill -9`) a metà di una cartella e di un archivio, poi SSD scollegato durante la copia; ripresa e controllo finale con `diff -r` e `b2sum -c`. Gira su macOS con `gtar`, `zstd` e `gb2sum` di Homebrew.
 - `test/prova_ripristino.py`: blackout in ognuno dei momenti in cui un file viene sostituito. Gira anche nelle prove automatiche di GitHub.
-- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash. Crea i dati da sola, gira anche nelle prove automatiche.
+- `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash, sostituzione completa di una sessione già sul server. Crea i dati da sola, gira anche nelle prove automatiche.
 
 In locale, senza Docker:
 

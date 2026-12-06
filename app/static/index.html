@@ -249,8 +249,8 @@ function chiedi(titolo, html, si) {
 const STATI = {
   nuova:      { t: "Nuove", b: "b-info", e: "Sessioni che sul server non ci sono: verranno copiate per intero (gli archivi vengono scompattati).", sel: true },
   da_completare: { t: "Copie da completare", b: "b-avviso", e: "Copie interrotte in precedenza (SSD scollegato, corrente mancata o Interrompi). I file già copiati e verificati sono a posto e non si ricopiano: copio solo quello che manca e alla fine la sessione risulta completa.", sel: true },
-  aggiornata: { t: "Aggiornate sull'SSD", b: "b-avviso", e: "Esistono sul server, ma sull'SSD ci sono file nuovi o cambiati: la versione dell'SSD sostituisce quella del server, file per file. I file che ci sono solo sul server restano dove sono, a meno che tu non scelga di eliminarli. Quelle segnate «da controllare» (file più piccoli sull'SSD, o file che ci sono solo sul server) non sono spuntate: apri l'elenco e decidi tu.", sel: true },
-  conflitto:  { t: "Conflitti", b: "b-errore", e: "Sul server ci sono file più recenti di quelli dell'SSD: forse li hai modificati direttamente sul server. Non le tocco, a meno che tu non le spunti a mano: in quel caso la versione dell'SSD sovrascrive anche i file più recenti.", sel: false },
+  aggiornata: { t: "Aggiornate sull'SSD", b: "b-avviso", e: "Esistono sul server, ma la versione dell'SSD è diversa (riaperta, modificata o pulita). Se la spunti, la sessione sul server diventa uguale a quella dell'SSD: copio i file nuovi e cambiati, li verifico, e solo dopo elimino dal server i file che sull'SSD non ci sono più. Quelle segnate «da controllare» (file più piccoli sull'SSD, o file da eliminare) non sono spuntate: apri l'elenco e decidi tu.", sel: true },
+  conflitto:  { t: "Conflitti", b: "b-errore", e: "Sul server ci sono file più recenti di quelli dell'SSD: forse li hai modificati direttamente sul server. Non le tocco, a meno che tu non le spunti a mano: in quel caso la sessione sul server diventa uguale a quella dell'SSD, sovrascrivendo anche i file più recenti ed eliminando quelli che sull'SSD non ci sono.", sel: false },
   zip_server: { t: "Ancora .zip sul server", b: "b-avviso", e: "Sul server la sessione è compressa in uno .zip: prima va espanso lo zip (funzione che arriverà), poi si confronta. Per ora non le tocco.", sel: false },
   errore:     { t: "Da guardare", b: "b-errore", e: "Voci che non so gestire o che hanno dato errore durante l'analisi. Non le tocco.", sel: false },
   identica:   { t: "Identiche", b: "b-ok", e: "Già sul server, uguali file per file (nome, dimensione e data, o contenuto). Non c'è niente da copiare: queste puoi cancellarle dall'SSD quando vuoi.", sel: false },
@@ -258,7 +258,10 @@ const STATI = {
 const ORDINE = ["nuova", "da_completare", "aggiornata", "conflitto", "zip_server", "errore", "identica"];
 const PASSI = [["pronto", "1 · Disco"], ["analisi", "2 · Analisi"], ["riepilogo", "3 · Riepilogo"], ["copia", "4 · Copia"], ["fine", "5 · Fatto"]];
 
-let S = { ultimo: 0, fase: null, analisi: null, scelte: {}, elimina: {}, risultato: null, log: [] };
+let S = { ultimo: 0, fase: null, analisi: null, scelte: {}, risultato: null, log: [] };
+// una sessione che c'è già sul server, se spuntata, viene sostituita del tutto da quella dell'SSD
+const SOSTITUZIONE = ["aggiornata", "conflitto", "da_completare"];
+const daEliminare = (els) => els.filter((e) => SOSTITUZIONE.includes(e.stato) && e.n_solo_server);
 
 function mostraPassi(fase) {
   const i = PASSI.findIndex((p) => p[0] === fase);
@@ -433,7 +436,7 @@ function cosaCambia(e) {
   if (e.n_cambiati) p.push(`${num(e.n_cambiati)} cambiati`);
   if (e.n_piu_piccoli) p.push(`<span style="color:var(--errore)">${num(e.n_piu_piccoli)} più piccoli sull'SSD</span>`);
   if (e.n_recenti_server) p.push(`<span style="color:var(--errore)">${num(e.n_recenti_server)} più recenti sul server</span>`);
-  if (e.n_solo_server) p.push(`${num(e.n_solo_server)} solo sul server`);
+  if (e.n_solo_server) p.push(`<span style="color:var(--errore)">${num(e.n_solo_server)} solo sul server (${byte(e.byte_solo_server || 0)}), da eliminare</span>`);
   if (e.uguali_contenuto) p.push(`${num(e.uguali_contenuto)} uguali ma con data diversa`);
   if (!p.length) p.push(`${num(e.uguali)} file uguali`);
   return p.join(" · ");
@@ -493,16 +496,10 @@ async function apriDettaglio(tr) {
   h += blocco("File cambiati (la versione dell'SSD sostituisce quella del server)", l.cambiati);
   h += blocco("Di questi, più piccoli sull'SSD che sul server (versione alleggerita?)", l.piu_piccoli);
   h += blocco("File più recenti sul server (conflitto)", l.recenti_server);
-  if (l.solo_server.length) {
-    h += blocco("File che ci sono solo sul server (restano, salvo tua scelta)", l.solo_server);
-    if (["aggiornata", "conflitto"].includes(e.stato))
-      h += `<label class="spunta" style="color:var(--errore)"><input type="checkbox" class="elim" ${S.elimina[e.rel] ? "checked" : ""}> dopo la copia verificata, elimina dal server questi ${num(l.solo_server.length)} file</label>`;
-  }
+  h += blocco(`<span style="color:var(--errore)">File che ci sono solo sul server: con la spunta li elimino, dopo la copia verificata (${byte(e.byte_solo_server || 0)})</span>`, l.solo_server);
   if (e.simili.length) h += `<div class="piccolo">Sessioni con la stessa data sul server: ${e.simili.map(esc).join(", ")}</div>`;
   if (!l.nuovi.length && !l.cambiati.length && !l.recenti_server.length && !l.solo_server.length) h += '<div class="piccolo">Nessuna differenza.</div>';
   cella.innerHTML = h;
-  const el = cella.querySelector("input.elim");
-  if (el) el.onchange = () => { S.elimina[e.rel] = el.checked; aggiornaFondo(); };
 }
 function aggiornaFondo() {
   const sel = selezionate();
@@ -510,10 +507,10 @@ function aggiornaFondo() {
   const v = velocita();
   const libero = S.analisi.libero_server;
   const conf = sel.filter((e) => e.stato === "conflitto").length;
-  const elim = sel.filter((e) => S.elimina[e.rel]).length;
+  const el_ = daEliminare(sel), elim = el_.reduce((x, e) => x + e.n_solo_server, 0);
   $("fondo-riass").innerHTML = sel.length
     ? `<b>${sel.length === 1 ? "1 sessione" : sel.length + " sessioni"}</b>, ${byte(scr)} da scrivere · tempo stimato <b>~${durata(stimaSecondi(sel))}</b>${v.misurate ? "" : " (velocità ipotizzate)"} · spazio libero sul server ${byte(libero)} → ${byte(libero - scr)}`
-      + (conf ? ` · <span style="color:var(--errore)">${conf} in conflitto</span>` : "") + (elim ? ` · <span style="color:var(--errore)">eliminazioni in ${elim}</span>` : "")
+      + (conf ? ` · <span style="color:var(--errore)">${conf} in conflitto</span>` : "") + (elim ? ` · <span style="color:var(--errore)">${num(elim)} file da eliminare (${byte(el_.reduce((x, e) => x + (e.byte_solo_server || 0), 0))})</span>` : "")
     : "Nessuna sessione selezionata.";
   $("btn-copia").disabled = !sel.length || scr > libero;
   const n = S.analisi.elementi.filter((e) => e.stato === "nuova"), ag = S.analisi.elementi.filter((e) => e.stato === "aggiornata");
@@ -523,7 +520,10 @@ function aggiornaFondo() {
   if (nSel.length) fr.push(`copierò <b>${nSel.length === 1 ? "1 sessione nuova" : nSel.length + " sessioni nuove"}</b> (${byte(nSel.reduce((x, e) => x + e.byte_da_scrivere, 0))}${nSel.some((e) => e.forma === "archivio") ? `, di cui ${nSel.filter((e) => e.forma === "archivio").length} da scompattare` : ""})`);
   const cSel = sel.filter((e) => e.stato === "da_completare");
   if (cSel.length) fr.push(`completerò <b>${cSel.length === 1 ? "1 copia interrotta" : cSel.length + " copie interrotte"}</b> (${byte(cSel.reduce((x, e) => x + e.byte_da_scrivere, 0))} che mancano)`);
-  if (aSel.length) fr.push(`aggiornerò <b>${aSel.length === 1 ? "1 sessione" : aSel.length + " sessioni"}</b> (${num(aSel.reduce((x, e) => x + e.n_nuovi, 0))} file nuovi e ${num(aSel.reduce((x, e) => x + e.n_cambiati, 0))} cambiati, ${byte(aSel.reduce((x, e) => x + e.byte_da_scrivere, 0))})`);
+  if (aSel.length) {
+    const nel = aSel.reduce((x, e) => x + e.n_solo_server, 0);
+    fr.push(`sostituirò <b>${aSel.length === 1 ? "1 sessione" : aSel.length + " sessioni"}</b> sul server con la versione dell'SSD (${num(aSel.reduce((x, e) => x + e.n_nuovi, 0))} file nuovi e ${num(aSel.reduce((x, e) => x + e.n_cambiati, 0))} cambiati, ${byte(aSel.reduce((x, e) => x + e.byte_da_scrivere, 0))}${nel ? `; <span style="color:var(--errore)">${num(nel)} file eliminati</span>` : ""})`);
+  }
   if (conf) fr.push(`<span style="color:var(--errore)">sovrascriverò ${conf} sessioni in conflitto</span>`);
   let testo = fr.length ? "Se premi <b>Avvia la copia</b>, " + fr.join(", ") + "." : "Al momento non ho niente da copiare.";
   if (id.length) testo += id.length === 1 ? ` <b>1 sessione è identica</b> a quella del server: puoi cancellarla dall'SSD quando vuoi.` : ` <b>${id.length} sessioni sono identiche</b> a quelle del server: puoi cancellarle dall'SSD quando vuoi.`;
@@ -536,17 +536,18 @@ $("btn-copia").onclick = async () => {
   const sel = selezionate();
   const scr = sel.reduce((x, e) => x + (e.byte_da_scrivere || 0), 0);
   const conf = sel.filter((e) => e.stato === "conflitto");
-  const elim = sel.filter((e) => S.elimina[e.rel]);
+  const elim = daEliminare(sel);
+  const nElim = elim.reduce((x, e) => x + e.n_solo_server, 0), bElim = elim.reduce((x, e) => x + (e.byte_solo_server || 0), 0);
   const ok = await chiedi("Avvio la copia?", `<ul>
     <li><b>${sel.length === 1 ? "1 sessione" : sel.length + " sessioni"}</b>, ${byte(scr)} da scrivere in <code>${esc(S.analisi.destinazione)}</code>, circa <b>${durata(stimaSecondi(sel))}</b>.</li>
     <li>Ogni file viene riletto e verificato prima di prendere il nome definitivo.</li>
     <li>L'SSD non viene modificato.</li>
     ${conf.length ? `<li style="color:var(--errore)">${conf.length} sessioni in conflitto: la versione dell'SSD sovrascrive anche i file più recenti del server.</li>` : ""}
-    ${elim.length ? `<li style="color:var(--errore)">In ${elim.length} sessioni elimino dal server i file che non sono sull'SSD.</li>` : "<li>Non elimino niente dal server.</li>"}
+    ${elim.length ? `<li style="color:var(--errore)"><b>${elim.length === 1 ? "1 sessione" : elim.length + " sessioni"} sul server ${elim.length === 1 ? "viene sostituita" : "vengono sostituite"} da quella dell'SSD</b>: dopo la copia verificata elimino ${num(nElim)} file (${byte(bElim)}) che sull'SSD non ci sono. Non si possono recuperare.</li>` : "<li>Non elimino niente dal server.</li>"}
   </ul>`, "Avvia la copia");
   if (!ok) return;
   const scelte = {};
-  for (const e of sel) scelte[e.rel] = { elimina_solo_server: !!S.elimina[e.rel] };
+  for (const e of sel) scelte[e.rel] = {};
   try { await api("/api/copia", { scelte }); } catch (e) { alert(e.message); }
 };
 
@@ -564,7 +565,7 @@ async function disegnaFine() {
   const icona = { ok: '<span class="badge b-ok">copiata e verificata</span>', errore: '<span class="badge b-errore">errore</span>', interrotta: '<span class="badge b-avviso">interrotta</span>', "non eseguita": '<span class="badge b-neutro">non eseguita</span>' };
   let h = `<div class="carta"><table><thead><tr><th>Sessione</th><th>Esito</th><th style="text-align:right">File</th><th style="text-align:right">Scritti</th><th style="text-align:right">Tempo</th></tr></thead><tbody>`;
   for (const x of r.esiti) h += `<tr><td class="nome">${esc(x.rel)}${x.motivo ? `<div class="piccolo" style="color:var(--errore)">${esc(x.motivo)}</div>` : ""}</td>
-    <td>${icona[x.esito] || esc(x.esito)}${x.esito !== "ok" && x.file ? `<div class="piccolo">${num(x.file)} file già a posto (${byte(x.byte)})</div>` : ""}${x.eliminati ? `<div class="piccolo">${x.eliminati} file eliminati dal server</div>` : ""}</td>
+    <td>${icona[x.esito] || esc(x.esito)}${x.esito !== "ok" && x.file ? `<div class="piccolo">${num(x.file)} file già a posto (${byte(x.byte)})</div>` : ""}${x.eliminati ? `<div class="piccolo">${num(x.eliminati)} file eliminati dal server</div>` : ""}${x.cartelle_tolte ? `<div class="piccolo">${num(x.cartelle_tolte)} cartelle vuote tolte</div>` : ""}</td>
     <td class="num">${x.file != null ? num(x.file) : ""}</td><td class="num">${x.byte != null ? byte(x.byte) : ""}</td><td class="num">${x.secondi ? durata(x.secondi) : ""}</td></tr>`;
   h += "</tbody></table></div>";
   h += `<h2>Si possono cancellare dall'SSD (${r.cancellabili.length})</h2>
@@ -597,7 +598,7 @@ async function giro() {
     vista("v-riepilogo");
     if (cambio || !S.analisi) {
       S.analisi = await api("/api/analisi");
-      S.scelte = {}; S.elimina = {};
+      S.scelte = {};
       for (const e of S.analisi.elementi) if (e.selezionata) S.scelte[e.rel] = true;
       disegnaRiepilogo();
     }

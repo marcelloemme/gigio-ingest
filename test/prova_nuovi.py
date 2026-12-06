@@ -8,7 +8,10 @@ Casi:
 - archivio nuovo con due cartelle principali e archivio nuovo rovinato: la copia fallisce senza
   lasciare niente sul server, e alla prossima analisi vengono letti per intero;
 - cartella con un file uguale ma con un'altra data: l'hash si calcola una volta, poi viene dalla cache;
-- archivio che c'è già sul server: si legge per intero e risulta identico.
+- archivio che c'è già sul server: si legge per intero e risulta identico;
+- sostituzione: una sessione spuntata che c'è già sul server diventa uguale a quella dell'SSD
+  (file in più eliminati, cartelle rimaste vuote tolte, elenco degli eliminati accanto al manifest),
+  salvo i file cambiati sul server dopo l'analisi; una sessione solo pulita sull'SSD risulta aggiornata.
 """
 import hashlib
 import io
@@ -198,6 +201,61 @@ try:
             if hashlib.blake2b(f.read()).hexdigest() != h:
                 sbagliati.append(rel)
     controlla(len(righe) == 5 and not sbagliati, f"manifest: {len(righe)} righe, tutte giuste")
+
+    print("== 6. sostituzione completa")
+    # sessione riaperta, modificata e riorganizzata sull'SSD
+    A_ssd, A_srv = os.path.join(SSD, "2024", "240201_Rifatta"), os.path.join(SRV, "2024", "240201_Rifatta")
+    dati_x = R(500_000)
+    scrivi(os.path.join(A_ssd, "240201.cosessiondb"), R(2000), T0 + 2 * 86400)
+    scrivi(os.path.join(A_ssd, "Capture", "x.RAF"), dati_x)
+    scrivi(os.path.join(A_ssd, "Output", "nuovo.jpg"), R(50_000))
+    os.makedirs(os.path.join(A_ssd, "Selects"))
+    scrivi(os.path.join(A_srv, "240201.cosessiondb"), R(1000))
+    scrivi(os.path.join(A_srv, "Vecchia", "x.RAF"), dati_x)
+    scrivi(os.path.join(A_srv, "Vecchia", ".DS_Store"), b"x")
+    scrivi(os.path.join(A_srv, "Trash", "scarto.RAF"), R(300_000))
+    scrivi(os.path.join(A_srv, "Capture", "y.RAF"), R(400_000))
+    os.makedirs(os.path.join(A_srv, "Vuota", "Dentro"))
+    # archivio solo pulito sull'SSD: niente da scrivere, due file in più sul server
+    dati_p = R(200_000)
+    archivio(os.path.join(SSD, "2025", "250401_Pulita.tzst"), [("250401_Pulita/Capture/a.RAF", dati_p)])
+    B_srv = os.path.join(SRV, "2025", "250401_Pulita")
+    scrivi(os.path.join(B_srv, "Capture", "a.RAF"), dati_p)
+    scrivi(os.path.join(B_srv, "Capture", "b.RAF"), R(100_000))
+    scrivi(os.path.join(B_srv, "Capture", "c.RAF"), R(100_000))
+
+    el, log = analizza()
+    a, b = el["2024/240201_Rifatta"], el["2025/250401_Pulita.tzst"]
+    controlla(a["stato"] == "aggiornata" and a.get("da_controllare") and not a["selezionata"], "240201_Rifatta: aggiornata, da controllare, non spuntata")
+    controlla(a["n_solo_server"] == 3 and a["byte_solo_server"] == 1_200_000, f"240201_Rifatta: 3 file solo sul server, 1,2 MB — {a['n_solo_server']}, {a['byte_solo_server']}")
+    controlla(b["stato"] == "aggiornata" and b["byte_da_scrivere"] == 0 and b["n_solo_server"] == 2, "250401_Pulita: aggiornata anche se solo pulita")
+    # c.RAF cambia sul server dopo l'analisi: non va eliminato
+    os.utime(os.path.join(B_srv, "Capture", "c.RAF"), (T0 + 5, T0 + 5))
+    es = copia(["2024/240201_Rifatta", "2025/250401_Pulita.tzst"])
+    controlla(es["2024/240201_Rifatta"]["esito"] == "ok" and es["2024/240201_Rifatta"]["eliminati"] == 3, "240201_Rifatta: copiata, 3 file eliminati")
+    controlla(es["2024/240201_Rifatta"]["cartelle_tolte"] == 4, f"240201_Rifatta: tolte Vecchia, Trash, Vuota, Vuota/Dentro — {es['2024/240201_Rifatta'].get('cartelle_tolte')}")
+
+    def albero(radice):
+        f, d = set(), set()
+        for x, ds, fs in os.walk(radice):
+            r = os.path.relpath(x, radice)
+            d.update(os.path.normpath(os.path.join(r, y)) for y in ds)
+            f.update(os.path.normpath(os.path.join(r, y)) for y in fs)
+        return f, d
+    fa, da = albero(A_ssd)
+    fb, db = albero(A_srv)
+    controlla(fa == fb and da == db, f"240201_Rifatta: sul server uguale all'SSD (file {sorted(fb)}, cartelle {sorted(db)})")
+    controlla(es["2025/250401_Pulita.tzst"]["esito"] == "ok" and es["2025/250401_Pulita.tzst"]["eliminati"] == 1, "250401_Pulita: eliminato b.RAF")
+    controlla(sorted(os.listdir(os.path.join(B_srv, "Capture"))) == ["a.RAF", "c.RAF"], "250401_Pulita: c.RAF, cambiato dopo l'analisi, resta")
+    el_ = [x for x in os.listdir(os.path.join(DATI, "manifest")) if x.endswith(".eliminati")]
+    voci = [l.split("\t")[0] for x in el_ for l in open(os.path.join(DATI, "manifest", x))]
+    controlla(sorted(voci) == sorted(["documenti/1_wip/2024/240201_Rifatta/Capture/y.RAF", "documenti/1_wip/2024/240201_Rifatta/Trash/scarto.RAF",
+                                      "documenti/1_wip/2024/240201_Rifatta/Vecchia/x.RAF", "documenti/1_wip/2025/250401_Pulita/Capture/b.RAF"]),
+              f"elenco degli eliminati accanto al manifest: {voci}")
+    el, log = analizza()
+    controlla(el["2024/240201_Rifatta"]["stato"] == "identica", "240201_Rifatta ora identica")
+    b = el["2025/250401_Pulita.tzst"]
+    controlla(b["stato"] == "aggiornata" and b["n_solo_server"] == 1, "250401_Pulita: resta solo c.RAF da decidere")
 finally:
     srv.terminate()
     srv.wait()
