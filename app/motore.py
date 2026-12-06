@@ -13,10 +13,14 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+import shutil
+import struct
 import tarfile
 import threading
 import time
 import unicodedata
+import zipfile
+import zlib
 from collections import deque
 
 try:
@@ -50,6 +54,8 @@ GRUPPO_FILE = int(os.environ.get("GRUPPO_FILE", "400"))
 RE_ARCHIVIO = re.compile(r"(?:\.tar\.zst|\.tar\.zstd|\.tzst)+$", re.I)
 RE_ALTRI_ARCHIVI = re.compile(r"\.(zip|rar|7z|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$", re.I)
 RE_ANNO = re.compile(r"\d{4}")
+RE_ESPANDIBILE = re.compile(r"(?:\.zip|\.tar\.zst|\.tar\.zstd|\.tzst)+$", re.I)  # archivi da espandere sul server
+PREF_TMP_ESP = ".gigio-espansione-"
 RE_DATA = re.compile(r"^(\d{6})[_ ]")
 
 
@@ -225,6 +231,40 @@ def sbircia_archivio(percorso):
                 continue
             return parti[0] if (len(parti) >= 2 or m.isdir()) else None
     return None
+
+
+def voci_zip(z):
+    """Membri utili di uno zip: [(ZipInfo, parti NFC)], senza __MACOSX, ._* e .DS_Store."""
+    out = []
+    for zi in z.infolist():
+        parti = parti_sicure(zi.filename)
+        if not parti or any(da_escludere(p) for p in parti):
+            continue
+        out.append((zi, parti))
+    return out
+
+
+def cima_comune(percorsi, sono_cartelle):
+    """Nome dell'unica cartella che contiene tutto, o None se i file stanno sciolti."""
+    prime = {p[0] for p in percorsi}
+    if len(prime) != 1:
+        return None
+    if all(len(p) >= 2 or d for p, d in zip(percorsi, sono_cartelle)):
+        return prime.pop()
+    return None
+
+
+def mtime_zip(zi):
+    """Data di modifica di un membro zip: dal campo esteso UT (UTC, al secondo) se c'è, altrimenti
+    dalla data DOS (ora locale, ai 2 secondi)."""
+    ex = zi.extra
+    i = 0
+    while i + 4 <= len(ex):
+        tag, ln = struct.unpack("<HH", ex[i:i + 4])
+        if tag == 0x5455 and ln >= 5 and ex[i + 4] & 1:
+            return float(struct.unpack("<i", ex[i + 5:i + 9])[0])
+        i += 4 + ln
+    return time.mktime(zi.date_time + (0, 0, -1))
 
 
 def parti_sicure(nome):
@@ -409,6 +449,9 @@ class Motore:
         self._fermata = None
         self._scansioni = {}
         self.riprendibili = {}  # file finale -> file temporaneo già verificato (archivi), per la ripresa
+        self.esp_rel = self.esp_dir = None  # espansione degli archivi già sul server
+        self.esp_analisi = self.esp_risultato = None
+        self._avanzi_esp = []
         self.ultimo_ripristino = None
         try:
             self.ripristina()
@@ -1582,6 +1625,369 @@ class Motore:
                         except OSError:
                             pass
             raise
+
+    # ---------- espansione degli archivi che sono già sul server ----------
+    def avvia_ricerca_archivi(self, rel):
+        """Cerca gli archivi di sessione in una cartella del server (e nelle sue cartelle-anno). Solo lettura."""
+        if self.occupato():
+            raise ErroreIngest("c'è già un lavoro in corso")
+        if not self.server_ok():
+            raise ErroreIngest(f"non trovo {self.server}: l'array è avviato?")
+        p, rel = self.risolvi(self.server, rel)
+        if not os.path.isdir(p):
+            raise ErroreIngest(f"la cartella non esiste: {rel}")
+        self.esp_rel, self.esp_dir = rel, p
+        self.esp_analisi = self.esp_risultato = None
+        self._avvia(self._cerca_archivi)
+
+    def _archivi_candidati(self):
+        """Archivi a livello di sessione: <cartella>/<archivio> e <cartella>/<anno>/<archivio>."""
+        voci = []
+        for e in sorted(os.scandir(self.esp_dir), key=lambda e: e.name):
+            if da_escludere(e.name) or e.name.startswith("."):
+                continue
+            if e.is_dir() and RE_ANNO.fullmatch(e.name):
+                for c in sorted(os.scandir(e.path), key=lambda c: c.name):
+                    if c.is_file() and not c.name.startswith(".") and RE_ESPANDIBILE.search(c.name):
+                        voci.append((nfc(e.name), c))
+            elif e.is_file() and RE_ESPANDIBILE.search(e.name):
+                voci.append(("", e))
+        return voci
+
+    def _cerca_archivi(self):
+        s = self.stato
+        self._apri_log("archivi")
+        self._inizia_fase("esp_analisi", f"Archivi in {self.esp_rel}", 0)
+        s.log(f"Cerco gli archivi di sessione in {self.esp_rel} (e nelle cartelle con il nome di un anno). Solo lettura.")
+        try:
+            # cartelle temporanee di un'espansione interrotta (blackout): l'archivio è ancora lì, si rifà da capo
+            avanzi = []
+            for d in [self.esp_dir] + [x.path for x in os.scandir(self.esp_dir) if x.is_dir() and RE_ANNO.fullmatch(x.name)]:
+                avanzi += [x.path for x in os.scandir(d) if x.is_dir() and x.name.startswith(PREF_TMP_ESP)]
+            candidati = self._archivi_candidati()
+            s.totale = len(candidati) or 1
+            elementi = []
+            for anno, e in candidati:
+                self._controlla()
+                rel = f"{anno}/{nfc(e.name)}" if anno else nfc(e.name)
+                s.corrente = rel
+                try:
+                    el = self._esamina_archivio(e.path, rel)
+                except (ErroreIngest, OSError, zipfile.BadZipFile, tarfile.TarError) as ex:
+                    el = {"rel": rel, "stato": "errore", "percorso": e.path, "avvisi": [str(ex)], "dim": e.stat().st_size,
+                          "formato": "zip" if e.name.lower().endswith(".zip") else "tzst", "dest": "", "n_file": 0, "byte_espansi": 0}
+                el["percorso"] = e.path
+                el["selezionata"] = el["stato"] in ("pronto", "doppio")
+                elementi.append(el)
+                s.log(f"{rel}: " + {"pronto": f"da espandere in {el['dest']} ({el['n_file']} file, {mb(el['byte_espansi'])})",
+                                     "doppio": f"c'è già la cartella {el['dest']}: la confronto con l'archivio e, se è uguale, tolgo solo l'archivio",
+                                     "errore": "non si può espandere"}[el["stato"]]
+                      + ("" if not el["avvisi"] else " — " + "; ".join(el["avvisi"])),
+                      "errore" if el["stato"] == "errore" else "info")
+                s.avanza(1)
+            st = os.statvfs(self.esp_dir)
+            self.esp_analisi = {"cartella": self.esp_rel, "elementi": elementi, "avanzi": [os.path.basename(a) for a in avanzi],
+                                "libero_server": st.f_bavail * st.f_frsize, "quando": time.time()}
+            self._avanzi_esp = avanzi
+            c = {k: sum(1 for x in elementi if x["stato"] == k) for k in ("pronto", "doppio", "errore")}
+            s.log(f"Trovati {len(elementi)} archivi: {c['pronto']} da espandere, {c['doppio']} con la cartella già presente, "
+                  f"{c['errore']} da guardare." + (f" Ci sono {len(avanzi)} cartelle temporanee di un'espansione interrotta: le tolgo quando espando." if avanzi else ""), "ok")
+            with s.lock:
+                s.fase = "esp_riepilogo"
+        except Annullato:
+            s.log("Ricerca interrotta.", "avviso")
+            with s.lock:
+                s.fase = "pronto"
+        except Exception as ex:
+            s.log(f"Ricerca degli archivi non riuscita: {ex}", "errore")
+            with s.lock:
+                s.fase = "pronto"
+        finally:
+            s.corrente = s.sotto = ""
+
+    def _esamina_archivio(self, percorso, rel):
+        """Indice dell'archivio (per uno .zip si legge solo la directory finale, senza estrarre)."""
+        nome = nfc(os.path.basename(percorso))
+        stelo = RE_ESPANDIBILE.sub("", nome)
+        el = {"rel": rel, "dim": os.path.getsize(percorso), "avvisi": [], "stelo": stelo}
+        if nome.lower().endswith(".zip"):
+            el["formato"] = "zip"
+            with zipfile.ZipFile(percorso) as z:
+                voci = voci_zip(z)
+                el["esclusi_macos"] = len(z.infolist()) - len(voci)
+            if any(zi.flag_bits & 1 for zi, _ in voci):
+                raise ErroreIngest("archivio cifrato (con password)")
+            metodi = {zi.compress_type for zi, _ in voci} - {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA}
+            if metodi:
+                raise ErroreIngest(f"metodo di compressione non gestito: {sorted(metodi)}")
+            cima = cima_comune([p for _, p in voci], [zi.is_dir() for zi, _ in voci])
+            file = [(zi, p) for zi, p in voci if not zi.is_dir()]
+            el["n_file"] = len(file)
+            el["byte_espansi"] = sum(zi.file_size for zi, _ in file)
+        else:
+            el["formato"] = "tzst"
+            cima = sbircia_archivio(percorso)
+            el["n_file"] = None  # si scopre durante l'espansione
+            el["byte_espansi"] = int(el["dim"] * RAPPORTO_ARCHIVI)
+            el["stimato"] = True
+        el["cima"] = cima
+        el["dest"] = f"{rel.rsplit('/', 1)[0]}/{stelo}" if "/" in rel else stelo
+        if cima and cima != stelo:
+            el["avvisi"].append(f"dentro c'è la cartella «{cima}»: la chiamo «{stelo}», come l'archivio")
+        if not cima:
+            el["avvisi"].append(f"i file non stanno in un'unica cartella: li metto in «{stelo}»")
+        dest_dir = os.path.join(self.esp_dir, *el["dest"].split("/"))
+        if os.path.lexists(dest_dir):
+            if not os.path.isdir(dest_dir):
+                raise ErroreIngest(f"c'è già un file che si chiama {el['dest']}")
+            el["stato"] = "doppio"
+        else:
+            el["stato"] = "pronto"
+        return el
+
+    def avvia_espansione(self, scelte):
+        if not self.esp_analisi:
+            raise ErroreIngest("prima cerca gli archivi")
+        el = {e["rel"]: e for e in self.esp_analisi["elementi"]}
+        lista = []
+        for rel in scelte:
+            e = el.get(rel)
+            if not e or e["stato"] not in ("pronto", "doppio"):
+                raise ErroreIngest(f"archivio non espandibile: {rel}")
+            lista.append(e)
+        if not lista:
+            raise ErroreIngest("nessun archivio selezionato")
+        self.esp_risultato = None
+        self._avvia(self._espandi, lista)
+
+    def _espandi(self, lista):
+        s = self.stato
+        cartella = self._apri_log("espansione")
+        ora = time.strftime("%Y-%m-%d_%H%M%S")
+        manifest_p = os.path.join(self.dati, "manifest", f"{ora[:15]}_espansione.b2")
+        totale = sum(e["dim"] + e["byte_espansi"] for e in lista)
+        self._inizia_fase("espansione", f"Espansione in {self.esp_rel}", totale)
+        s.da_scrivere = sum(e["byte_espansi"] for e in lista if e["stato"] == "pronto")
+        s.log(f"Espando {len(lista)} archivi in {self.esp_rel}. Ogni archivio si estrae in una cartella temporanea nascosta: "
+              "ogni file si controlla (CRC dello zip o checksum zstd, poi hash riletto), tutto si scrive sui dischi, "
+              "poi la cartella prende il nome della sessione e solo allora si cancella l'archivio.")
+        for a in getattr(self, "_avanzi_esp", []):
+            if os.path.isdir(a):
+                shutil.rmtree(a)
+                s.log(f"Tolta la cartella temporanea di un'espansione interrotta: {os.path.basename(a)}", "avviso")
+        self._avanzi_esp = []
+        self._attivi, self._fatte, self._fermata = [], 0, None
+        esiti = []
+        with open(manifest_p, "a", encoding="utf-8") as manifest:
+
+            def lavora(i, e):
+                if s.annulla:
+                    return {"rel": e["rel"], "esito": "non eseguita"}
+                t0 = time.time()
+                self._mostra(e["rel"], True, len(lista), "archivi")
+                try:
+                    if e["stato"] == "pronto":
+                        st = self._espandi_uno(e, manifest, manifest_p, i, len(lista))
+                    else:
+                        st = self._verifica_doppio(e, manifest_p, i, len(lista))
+                    return {"rel": e["rel"], **st, "secondi": time.time() - t0}
+                except Annullato:
+                    s.log(f"{e['rel']}: interrotta. L'archivio è al suo posto, niente è cambiato.", "avviso")
+                    return {"rel": e["rel"], "esito": "interrotta"}
+                except Exception as ex:
+                    motivo = str(ex)
+                    if isinstance(ex, (zipfile.BadZipFile, zlib.error, EOFError)):
+                        motivo = f"archivio rovinato, un file non torna con il suo controllo ({ex})"
+                    s.log(f"{e['rel']}: ERRORE — {motivo}. L'archivio è al suo posto, niente è cambiato.", "errore")
+                    return {"rel": e["rel"], "esito": "errore", "motivo": motivo}
+                finally:
+                    self._mostra(e["rel"], False, len(lista), "archivi")
+
+            with ThreadPoolExecutor(PARALLELI_COPIA) as ex:
+                futuri = [ex.submit(lavora, i, e) for i, e in enumerate(lista, 1)]
+                for f in futuri:
+                    esiti.append(f.result())
+        ok = [x for x in esiti if x["esito"] in ("espanso", "gia_espanso")]
+        self.esp_risultato = {"esiti": esiti, "manifest": os.path.basename(manifest_p), "cartella": os.path.basename(cartella),
+                              "durata": time.time() - s.inizio}
+        with open(os.path.join(cartella, "risultato.json"), "w", encoding="utf-8") as f:
+            json.dump(self.esp_risultato, f, ensure_ascii=False, indent=1)
+        s.log(f"Fine: {len(ok)} archivi su {len(lista)} espansi e cancellati, in {durata(self.esp_risultato['durata'])}.",
+              "ok" if len(ok) == len(lista) else "avviso")
+        with s.lock:
+            s.fase = "esp_fine"
+            s.corrente = s.sotto = ""
+
+    def _apri_membri(self, e, percorso):
+        """Generatore (relativo, dimensione, mtime, flusso | None per le cartelle) dei membri utili dell'archivio,
+        senza la cartella principale e senza la roba di macOS. Alla fine l'archivio è controllato per intero."""
+        s = self.stato
+        cima = e.get("cima")
+
+        def togli_cima(parti):
+            if cima:
+                if parti[0] != cima:
+                    raise ErroreIngest(f"l'archivio è cambiato dopo la ricerca ({'/'.join(parti)} fuori da {cima})")
+                parti = parti[1:]
+            return "/".join(parti)
+
+        if e["formato"] == "zip":
+            with zipfile.ZipFile(percorso) as z:
+                for zi, parti in voci_zip(z):
+                    self._controlla()
+                    r = togli_cima(parti)
+                    if not r:
+                        continue
+                    if zi.is_dir():
+                        yield r, 0, None, None
+                        continue
+                    with z.open(zi) as f:  # zipfile controlla il CRC-32 a fine lettura
+                        yield r, zi.file_size, mtime_zip(zi), f
+                    s.avanza(zi.compress_size)
+        else:
+            with FlussoArchivio(percorso, s.avanza) as flusso:
+                tf = tarfile.open(fileobj=flusso, mode="r|")
+                for m in tf:
+                    self._controlla()
+                    parti = parti_sicure(m.name)
+                    if not parti or any(da_escludere(p) for p in parti):
+                        continue
+                    r = togli_cima(parti)
+                    if not r:
+                        continue
+                    if m.isdir():
+                        yield r, 0, None, None
+                    elif m.isfile():
+                        yield r, m.size, float(m.mtime), tf.extractfile(m)
+                flusso.svuota()  # checksum zstd di tutto l'archivio
+
+    def _espandi_uno(self, e, manifest, manifest_p, i, n):
+        s = self.stato
+        percorso = e["percorso"]
+        finale = os.path.join(self.esp_dir, *e["dest"].split("/"))
+        genitore = os.path.dirname(finale)
+        tmp = os.path.join(genitore, PREF_TMP_ESP + hashlib.sha1(e["dest"].encode()).hexdigest()[:12])
+        st0 = os.stat(percorso)
+        if st0.st_size != e["dim"]:
+            raise ErroreIngest("l'archivio è cambiato dopo la ricerca: rifai la ricerca")
+        if os.path.lexists(finale):
+            raise ErroreIngest(f"nel frattempo è comparsa la cartella {e['dest']}")
+        s.log(f"[{i}/{n}] {e['rel']} → {e['dest']}")
+        if os.path.lexists(tmp):
+            shutil.rmtree(tmp)
+        os.mkdir(tmp, 0o777)
+        file = {}
+        try:
+            for r, dim, mt, f in self._apri_membri(e, percorso):
+                dst = os.path.join(tmp, *r.split("/"))
+                if f is None:
+                    os.makedirs(dst, 0o777, exist_ok=True)
+                    continue
+                if r in file:
+                    raise ErroreIngest(f"due file con lo stesso nome (dopo la normalizzazione degli accenti): {r}")
+                os.makedirs(os.path.dirname(dst), 0o777, exist_ok=True)
+                h = hashlib.blake2b()
+                letti = 0
+                fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                with os.fdopen(fd, "wb") as out:
+                    while True:
+                        b = f.read(CHUNK)
+                        if not b:
+                            break
+                        h.update(b)
+                        out.write(b)
+                        letti += len(b)
+                        self._controlla()
+                if letti != dim:
+                    raise ErroreIngest(f"{r}: letti {letti} byte invece di {dim}")
+                if mt is not None:
+                    os.utime(dst, (mt, mt))
+                hd = h.hexdigest()
+                if hash_file(dst, s.avanza, lambda: s.annulla) != hd:
+                    raise ErroreIngest(f"{r}: l'hash riletto non corrisponde")
+                file[r] = (hd, dim)
+                with s.lock:
+                    s.scritti += dim
+            scrivi_sul_disco()
+            if os.path.lexists(finale):
+                raise ErroreIngest(f"nel frattempo è comparsa la cartella {e['dest']}")
+            os.rename(tmp, finale)
+        except BaseException:
+            with s.lock:
+                s.scritti -= sum(d for _, d in file.values())
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        voce = lambda r: "/".join(x for x in (self.esp_rel, e["dest"], r) if x)  # noqa: E731
+        with self._lock_manifest:
+            for r, (hd, dim) in sorted(file.items()):
+                riga_manifest(manifest, hd, voce(r))
+            manifest.flush()
+            os.fsync(manifest.fileno())
+        for r, (hd, dim) in file.items():
+            p = os.path.join(finale, *r.split("/"))
+            try:
+                stf = os.stat(p)
+                self.cache_hash.metti(CacheHash.chiave(p, stf.st_size, stf.st_mtime), hd)
+            except OSError:
+                pass
+        self._togli_archivio(percorso, e, manifest_p)
+        b = sum(d for _, d in file.values())
+        s.log(f"[{i}/{n}] {e['rel']}: fatto — {len(file)} file scritti e verificati ({mb(b)}) in {e['dest']}, archivio cancellato", "ok")
+        return {"esito": "espanso", "file": len(file), "byte": b}
+
+    def _verifica_doppio(self, e, manifest_p, i, n):
+        """La cartella c'è già (espansione a mano, o blackout tra il nome e la cancellazione): si confronta
+        ogni file con l'archivio; se tutti ci sono e sono identici, si cancella solo l'archivio."""
+        s = self.stato
+        percorso = e["percorso"]
+        finale = os.path.join(self.esp_dir, *e["dest"].split("/"))
+        s.log(f"[{i}/{n}] {e['rel']}: la cartella {e['dest']} c'è già, la confronto con l'archivio")
+        diversi, mancano, n_ok = [], [], 0
+        for r, dim, mt, f in self._apri_membri(e, percorso):
+            if f is None:
+                continue
+            p = os.path.join(finale, *r.split("/"))
+            if not os.path.isfile(p):
+                # sul server i nomi sono NFC: una cartella espansa a mano dal Mac potrebbe averli NFD
+                p2 = os.path.join(finale, *unicodedata.normalize("NFD", r).split("/"))
+                if os.path.isfile(p2):
+                    p = p2
+                else:
+                    mancano.append(r)
+                    while f.read(CHUNK):
+                        pass
+                    continue
+            h = hashlib.blake2b()
+            while True:
+                b = f.read(CHUNK)
+                if not b:
+                    break
+                h.update(b)
+            if os.path.getsize(p) != dim or hash_file(p, s.avanza, lambda: s.annulla) != h.hexdigest():
+                diversi.append(r)
+            else:
+                n_ok += 1
+        if diversi or mancano:
+            msg = ((f"{len(mancano)} file dell'archivio mancano nella cartella" if len(mancano) > 1 else "1 file dell'archivio manca nella cartella") if mancano else "") + \
+                  (" e " if mancano and diversi else "") + ((f"{len(diversi)} file sono diversi" if len(diversi) > 1 else "1 file è diverso") if diversi else "")
+            for r in (mancano + diversi)[:50]:
+                s.log(f"  {'manca' if r in mancano else 'diverso'}: {r}", "avviso")
+            raise ErroreIngest(msg + ": non cancello l'archivio, guarda tu")
+        self._togli_archivio(percorso, e, manifest_p)
+        s.log(f"[{i}/{n}] {e['rel']}: la cartella contiene tutti i {n_ok} file dell'archivio, identici: archivio cancellato", "ok")
+        return {"esito": "gia_espanso", "file": n_ok}
+
+    def _togli_archivio(self, percorso, e, manifest_p):
+        st = os.stat(percorso)
+        if st.st_size != e["dim"]:
+            raise ErroreIngest("l'archivio è cambiato durante l'espansione: non lo cancello")
+        elenco = manifest_p[:-3] + ".eliminati" if manifest_p.endswith(".b2") else manifest_p + ".eliminati"
+        with self._lock_manifest:
+            with open(elenco, "a", encoding="utf-8") as f:
+                f.write(f"{self.esp_rel}/{e['rel']}\t{e['dim']}\t{time.strftime('%Y-%m-%d %H:%M:%S')}\tarchivio espanso in {e['dest']}\n")
+                f.flush()
+                os.fsync(f.fileno())
+        os.unlink(percorso)
 
 
 def togli_cartelle_in_piu(radice, tenere):

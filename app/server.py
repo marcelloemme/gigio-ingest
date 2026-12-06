@@ -100,10 +100,17 @@ class Gestore(BaseHTTPRequestHandler):
             return self._json({"errore": "voce non trovata"}, 404)
         if u.path == "/api/risultato":
             return self._json(m.risultato)
+        if u.path == "/api/archivi":
+            a = m.esp_analisi
+            return self._json(None if not a else {**a, "elementi": [{k: v for k, v in e.items() if k != "percorso"} for e in a["elementi"]]})
+        if u.path == "/api/archivi/risultato":
+            return self._json(m.esp_risultato)
         if u.path.startswith("/scarica/"):
             parti = u.path.split("/")
             nome = os.path.basename(urllib.parse.unquote(parti[-1]))
             if parti[2] == "manifest":
+                return self._file(os.path.join(m.dati, "manifest", nome), "text/plain; charset=utf-8", nome)
+            if parti[2] == "eliminati":
                 return self._file(os.path.join(m.dati, "manifest", nome), "text/plain; charset=utf-8", nome)
             if parti[2] == "log":
                 return self._file(os.path.join(m.dati, "rapporti", nome, "log.txt"), "text/plain; charset=utf-8", f"{nome}.txt")
@@ -119,6 +126,10 @@ class Gestore(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/analizza":
                 m.avvia_analisi(corpo["sorgente"], corpo["destinazione"], bool(corpo.get("rileggi")))
+            elif self.path == "/api/archivi/cerca":
+                m.avvia_ricerca_archivi(corpo["cartella"])
+            elif self.path == "/api/archivi/espandi":
+                m.avvia_espansione(corpo["scelte"])
             elif self.path == "/api/copia":
                 m.avvia_copia(corpo["scelte"])
             elif self.path == "/api/interrompi":
@@ -128,6 +139,7 @@ class Gestore(BaseHTTPRequestHandler):
                 if m.occupato():
                     raise ErroreIngest("c'è un lavoro in corso")
                 m.analisi = m.risultato = None
+                m.esp_analisi = m.esp_risultato = None
                 m.stato.fase = "pronto"
             else:
                 return self._json({"errore": "non trovato"}, 404)

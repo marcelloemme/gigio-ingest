@@ -132,6 +132,16 @@
     <h1 id="benv-titolo">Ciao</h1>
     <p class="lead" id="benv-lead"></p>
     <div id="benv-dischi"></div>
+    <div class="carta" id="carta-archivi">
+      <div class="campo">
+        <div class="etichetta">Archivi già sul server <span class="piccolo">— sessioni rimaste compresse (.zip, .tzst)</span></div>
+        <div class="riga-campo"><span class="prefisso">server /</span><input id="in-esp" value="documenti/1_wip" spellcheck="false"><button id="btn-sf-esp">Scegli…</button></div>
+      </div>
+      <div style="display:flex; align-items:center; gap:16px; margin-top:16px; flex-wrap:wrap">
+        <button id="btn-cerca-arch">Cerca archivi da espandere</button>
+        <span class="piccolo">Cerca gli archivi nella cartella e nelle sue cartelle-anno (non dentro le sessioni, dove possono esserci consegne ai clienti). Prima ti mostro l'elenco: niente si tocca finché non premi <b>Espandi</b>.</span>
+      </div>
+    </div>
     <div class="carta piccolo">
       <b>Cosa fa questo strumento.</b> Confronta una cartella dell'SSD (per esempio <code>M1/1_wip</code>) con una
       cartella del server (per esempio <code>documenti/1_wip</code>) e copia quello che manca o è cambiato. Gli archivi <code>.tzst</code>
@@ -171,6 +181,18 @@
     <div class="griglia" id="riep-numeri"></div>
     <div id="riep-frase"></div>
     <div id="riep-gruppi"></div>
+  </section>
+
+  <!-- Archivi già sul server: elenco -->
+  <section id="v-archivi" class="nascosto">
+    <h1>Archivi da espandere</h1>
+    <p class="lead" id="arch-lead"></p>
+    <div id="arch-corpo"></div>
+    <div class="nota info" id="arch-riass" style="margin-top:12px"></div>
+    <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:16px">
+      <button id="btn-arch-indietro">Torna all'inizio</button>
+      <button class="primario" id="btn-arch-espandi">Espandi e cancella gli archivi</button>
+    </div>
   </section>
 
   <!-- 5. Fine -->
@@ -256,6 +278,8 @@ const STATI = {
   identica:   { t: "Identiche", b: "b-ok", e: "Già sul server, uguali file per file (nome, dimensione e data, o contenuto). Non c'è niente da copiare: queste puoi cancellarle dall'SSD quando vuoi.", sel: false },
 };
 const ORDINE = ["nuova", "da_completare", "aggiornata", "conflitto", "zip_server", "errore", "identica"];
+const PASSI_ESP = [["pronto", "1 · Cartella"], ["esp_analisi", "2 · Ricerca"], ["esp_riepilogo", "3 · Archivi"], ["espansione", "4 · Espansione"], ["esp_fine", "5 · Fatto"]];
+const ESPANSIONE = (f) => f === "espansione" || f.startsWith("esp_");
 const PASSI = [["pronto", "1 · Disco"], ["analisi", "2 · Analisi"], ["riepilogo", "3 · Riepilogo"], ["copia", "4 · Copia"], ["fine", "5 · Fatto"]];
 
 let S = { ultimo: 0, fase: null, analisi: null, scelte: {}, risultato: null, log: [] };
@@ -264,11 +288,12 @@ const SOSTITUZIONE = ["aggiornata", "conflitto", "da_completare"];
 const daEliminare = (els) => els.filter((e) => SOSTITUZIONE.includes(e.stato) && e.n_solo_server);
 
 function mostraPassi(fase) {
-  const i = PASSI.findIndex((p) => p[0] === fase);
-  $("passi").innerHTML = PASSI.map(([k, t], j) => `<span class="passo ${j === i ? "attivo" : j < i ? "fatto" : ""}">${j < i ? "✓ " : ""}${t}</span>`).join("");
+  const passi = ESPANSIONE(fase) ? PASSI_ESP : PASSI;
+  const i = passi.findIndex((p) => p[0] === fase);
+  $("passi").innerHTML = passi.map(([k, t], j) => `<span class="passo ${j === i ? "attivo" : j < i ? "fatto" : ""}">${j < i ? "✓ " : ""}${t}</span>`).join("");
 }
 function vista(id) {
-  for (const v of ["v-pronto", "v-lavoro", "v-riepilogo", "v-fine"]) $(v).classList.toggle("nascosto", v !== id);
+  for (const v of ["v-pronto", "v-lavoro", "v-riepilogo", "v-archivi", "v-fine"]) $(v).classList.toggle("nascosto", v !== id);
 }
 
 // ---------- log ----------
@@ -360,14 +385,14 @@ function disegnaBenvenuto(st) {
 
 // ---------- scelta di una cartella ----------
 async function sfoglia(quale) {
-  const campo = quale === "sorgente" ? "in-src" : "in-dst";
+  const campo = quale === "sorgente" ? "in-src" : quale === "espansione" ? "in-esp" : "in-dst";
   const radice = quale === "sorgente" ? "Dischi collegati" : "Share del server";
   let percorso = $(campo).value.trim().replace(/^\/+|\/+$/g, "");
-  $("sf-titolo").textContent = quale === "sorgente" ? "Scegli la cartella di partenza" : "Scegli la cartella di arrivo";
+  $("sf-titolo").textContent = quale === "sorgente" ? "Scegli la cartella di partenza" : quale === "espansione" ? "Scegli dove cercare gli archivi" : "Scegli la cartella di arrivo";
   $("velo-sf").classList.add("aperto");
   async function vai(p) {
     let r;
-    try { r = await api(`/api/sfoglia?quale=${quale}&percorso=${encodeURIComponent(p)}`); }
+    try { r = await api(`/api/sfoglia?quale=${quale === "sorgente" ? "sorgente" : "destinazione"}&percorso=${encodeURIComponent(p)}`); }
     catch (e) { r = { percorso: "", esiste: true, cartelle: [] }; }
     if (!r.esiste && p) { const su = p.split("/").slice(0, -1).join("/"); return vai(su); }
     percorso = r.percorso;
@@ -382,7 +407,7 @@ async function sfoglia(quale) {
   $("sf-no").onclick = () => $("velo-sf").classList.remove("aperto");
   $("sf-si").onclick = () => {
     $(campo).value = percorso;
-    S.form[quale] = percorso;
+    if (S.form) S.form[quale] = percorso;
     $(campo).dispatchEvent(new Event("input"));
     $("velo-sf").classList.remove("aperto");
   };
@@ -391,9 +416,13 @@ async function sfoglia(quale) {
 // ---------- 2/4. lavoro ----------
 function disegnaLavoro(st) {
   const s = st.stato;
-  const analisi = s.fase === "analisi";
-  $("lav-titolo").textContent = analisi ? `Sto analizzando ${st.sorgente}` : `Sto copiando ${st.sorgente} → ${st.destinazione}`;
-  $("lav-lead").innerHTML = analisi
+  const esp = ESPANSIONE(s.fase);
+  const analisi = s.fase === "analisi" || s.fase === "esp_analisi";
+  $("lav-titolo").textContent = s.fase === "esp_analisi" ? "Cerco gli archivi sul server" : s.fase === "espansione" ? "Sto espandendo gli archivi"
+    : analisi ? `Sto analizzando ${st.sorgente}` : `Sto copiando ${st.sorgente} → ${st.destinazione}`;
+  $("lav-lead").innerHTML = s.fase === "esp_analisi" ? "Leggo solo l'indice di ogni archivio: niente si estrae e niente si scrive."
+    : s.fase === "espansione" ? "Ogni archivio si estrae in una cartella temporanea nascosta. Ogni file si controlla (CRC dello zip o checksum zstd, poi hash riletto) e tutto si scrive sui dischi; solo allora la cartella prende il nome della sessione e l'archivio si cancella. Se salta la corrente, l'archivio è ancora al suo posto."
+    : analisi
     ? "Prima guardo quali sessioni dell'SSD ci sono già sul server. Solo quelle le leggo e le confronto, più d'una alla volta; quelle nuove non serve leggerle adesso: si leggono una volta sola durante la copia. Solo lettura: non scrivo niente."
     : "Ogni file si scrive con un nome temporaneo, si rilegge e si confronta con l'originale. I file verificati vengono scritti sui dischi a gruppi, e solo dopo prendono il loro nome definitivo. Se salta la corrente o si scollega l'SSD, quello che è già a posto resta a posto e alla ripresa si continua da lì.";
   const p = s.totale ? Math.min(100, (100 * s.fatti) / s.totale) : 0;
@@ -401,10 +430,10 @@ function disegnaLavoro(st) {
   $("lav-barra").style.width = p + "%";
   // in copia il "lavoro" conta letture dall'SSD + riletture di verifica: si mostrano invece i dati sul server
   const dati = !analisi && s.da_scrivere && s.totale;
-  $("lav-byte").textContent = dati ? `${byte(s.scritti || 0)} scritti e verificati di ~${byte(s.da_scrivere)}`
+  $("lav-byte").textContent = s.fase === "esp_analisi" ? `${num(s.fatti)} di ${num(s.totale)} archivi` : dati ? `${byte(s.scritti || 0)} scritti e verificati di ~${byte(s.da_scrivere)}`
     : s.totale ? `${byte(Math.min(s.fatti, s.totale))} di ${byte(s.totale)}` : "";
   const vel = dati ? (s.velocita * s.da_scrivere) / s.totale : s.velocita;
-  $("lav-vel").textContent = vel ? (dati ? "~" : "") + byte(vel) + "/s" : "—";
+  $("lav-vel").textContent = s.fase === "esp_analisi" ? "—" : vel ? (dati ? "~" : "") + byte(vel) + "/s" : "—";
   $("lav-trasc").textContent = durata(s.trascorso);
   $("lav-eta").textContent = s.eta != null && s.fatti > 0 ? durata(s.eta) : "calcolo…";
   $("lav-corrente").textContent = s.corrente || "";
@@ -413,7 +442,9 @@ function disegnaLavoro(st) {
 }
 $("btn-interrompi").onclick = async () => {
   const copia = S.fase === "copia";
-  const ok = await chiedi("Interrompere?", copia
+  const ok = await chiedi("Interrompere?", S.fase === "espansione"
+    ? "<p>Mi fermo alla fine del file in corso. Gli archivi già espansi restano espansi; quello in lavorazione resta com'è, intero, e tolgo la sua cartella temporanea.</p>"
+    : copia
     ? "<p>Mi fermo alla fine del file in corso. Tutto quello che è già stato copiato e verificato resta al suo posto. Per riprendere basta una nuova analisi: la sessione a metà risulta «da completare» e copio solo quello che manca.</p>"
     : "<p>Mi fermo subito. L'analisi non ha scritto niente.</p>", "Interrompi");
   if (ok) { S.annullato = true; await api("/api/interrompi", {}); }
@@ -584,6 +615,76 @@ async function disegnaFine() {
   $("btn-nuova").onclick = async () => { await api("/api/ricomincia", {}); S.analisi = S.risultato = null; };
 }
 
+// ---------- archivi già sul server ----------
+$("btn-sf-esp").onclick = () => sfoglia("espansione");
+$("btn-cerca-arch").onclick = async () => {
+  const b = $("btn-cerca-arch"); b.disabled = true;
+  try { await api("/api/archivi/cerca", { cartella: $("in-esp").value.trim() }); } catch (e) { alert(e.message); }
+  b.disabled = false;
+};
+const STATI_ARCH = {
+  pronto: '<span class="badge b-info">da espandere</span>',
+  doppio: '<span class="badge b-avviso">cartella già presente</span>',
+  errore: '<span class="badge b-errore">da guardare</span>',
+};
+const arc = (n) => n === 1 ? "1 archivio" : `${n} archivi`;
+function archiviScelti() { return S.arch.elementi.filter((e) => S.sceltiArch[e.rel]); }
+function disegnaArchivi() {
+  const a = S.arch;
+  $("arch-lead").innerHTML = `In <code>${esc(a.cartella)}</code> e nelle sue cartelle-anno ho trovato <b>${arc(a.elementi.length)}</b>. Per ognuno ho letto solo l'indice. Con la spunta lo estraggo in una cartella con il nome della sessione e, solo dopo aver controllato ogni file, cancello l'archivio. Se la cartella c'è già, la confronto con l'archivio e cancello l'archivio solo se dentro c'è tutto, identico.`
+    + (a.avanzi.length ? `<div class="nota avviso" style="margin-top:10px">${a.avanzi.length} cartelle temporanee di un'espansione interrotta: le tolgo all'avvio (i loro archivi sono ancora al loro posto).</div>` : "");
+  if (!a.elementi.length) { $("arch-corpo").innerHTML = '<div class="carta piccolo">Nessun archivio da espandere qui.</div>'; }
+  else {
+    let h = `<div class="carta tab"><table><thead><tr><th style="width:34px"></th><th>Archivio</th><th>Dimensione</th><th style="text-align:right">File</th><th>Diventa</th></tr></thead><tbody>`;
+    for (const e of a.elementi) {
+      h += `<tr><td>${e.stato !== "errore" ? `<input type="checkbox" class="sel-arch" data-rel="${esc(e.rel)}" ${S.sceltiArch[e.rel] ? "checked" : ""}>` : ""}</td>
+        <td class="nome">${STATI_ARCH[e.stato] || ""} ${esc(e.rel)}${e.avvisi.map((x) => `<div class="piccolo" style="color:var(--avviso)">⚠︎ ${esc(x)}</div>`).join("")}${e.esclusi_macos ? `<div class="piccolo">${num(e.esclusi_macos)} voci di macOS (__MACOSX, ._*) scartate</div>` : ""}</td>
+        <td class="piccolo">${esc(e.formato)} ${byte(e.dim)} → ${e.stimato ? "~" : ""}${byte(e.byte_espansi)}</td>
+        <td class="num">${e.n_file != null ? num(e.n_file) : "?"}</td>
+        <td class="piccolo"><code>${esc(e.dest)}</code></td></tr>`;
+    }
+    $("arch-corpo").innerHTML = h + "</tbody></table></div>";
+    for (const cb of document.querySelectorAll("input.sel-arch")) cb.onchange = () => { S.sceltiArch[cb.dataset.rel] = cb.checked; riassuntoArchivi(); };
+  }
+  riassuntoArchivi();
+}
+function riassuntoArchivi() {
+  const sel = archiviScelti(), pr = sel.filter((e) => e.stato === "pronto"), dp = sel.filter((e) => e.stato === "doppio");
+  const scr = pr.reduce((x, e) => x + e.byte_espansi, 0);
+  $("arch-riass").innerHTML = sel.length
+    ? `Espando <b>${arc(pr.length)}</b> (${byte(scr)} da scrivere, spazio libero ${byte(S.arch.libero_server)})${dp.length ? `, ne confronto <b>${dp.length}</b> con la cartella già presente` : ""}, poi cancello <b>${arc(sel.length)}</b> (${byte(sel.reduce((x, e) => x + e.dim, 0))}).`
+    : "Nessun archivio selezionato.";
+  $("btn-arch-espandi").disabled = !sel.length || scr > S.arch.libero_server;
+}
+$("btn-arch-indietro").onclick = async () => { await api("/api/ricomincia", {}); S.arch = null; };
+$("btn-arch-espandi").onclick = async () => {
+  const sel = archiviScelti(), pr = sel.filter((e) => e.stato === "pronto"), dp = sel.filter((e) => e.stato === "doppio");
+  const ok = await chiedi("Espando e cancello gli archivi?", `<ul>
+    <li><b>${arc(pr.length)}</b> da espandere in <code>${esc(S.arch.cartella)}</code>: ${byte(pr.reduce((x, e) => x + e.byte_espansi, 0))} da scrivere.</li>
+    ${dp.length ? `<li>${arc(dp.length)} con la cartella già presente: ${dp.length === 1 ? "lo confronto" : "li confronto"} file per file; se c'è tutto, identico, cancello solo l'archivio.</li>` : ""}
+    <li>Ogni file si controlla prima che la cartella prenda il nome della sessione. Un archivio con un errore resta al suo posto e la sua cartella temporanea si toglie.</li>
+    <li style="color:var(--errore)">Dopo la verifica <b>cancello ${arc(sel.length)}</b> (${byte(sel.reduce((x, e) => x + e.dim, 0))}). Non si possono recuperare; restano le cartelle espanse.</li>
+  </ul>`, "Espandi e cancella");
+  if (!ok) return;
+  try { await api("/api/archivi/espandi", { scelte: sel.map((e) => e.rel) }); } catch (e) { alert(e.message); }
+};
+async function disegnaFineEsp() {
+  const r = await api("/api/archivi/risultato");
+  if (!r) return;
+  const ok = r.esiti.filter((x) => ["espanso", "gia_espanso"].includes(x.esito)), ko = r.esiti.filter((x) => !["espanso", "gia_espanso"].includes(x.esito));
+  $("fine-titolo").textContent = ko.length ? "Espansione finita, con qualche problema" : "Fatto: archivi espansi e cancellati";
+  $("fine-lead").innerHTML = `${ok.length} archivi su ${r.esiti.length} espansi e cancellati in ${durata(r.durata)}.` + (ko.length ? " Gli altri sono ancora al loro posto, interi: guarda qui sotto." : "");
+  const icona = { espanso: '<span class="badge b-ok">espanso, archivio cancellato</span>', gia_espanso: '<span class="badge b-ok">cartella identica, archivio cancellato</span>', errore: '<span class="badge b-errore">errore: archivio al suo posto</span>', interrotta: '<span class="badge b-avviso">interrotto: archivio al suo posto</span>', "non eseguita": '<span class="badge b-neutro">non eseguito</span>' };
+  let h = `<div class="carta"><table><thead><tr><th>Archivio</th><th>Esito</th><th style="text-align:right">File</th><th style="text-align:right">Scritti</th><th style="text-align:right">Tempo</th></tr></thead><tbody>`;
+  for (const x of r.esiti) h += `<tr><td class="nome">${esc(x.rel)}${x.motivo ? `<div class="piccolo" style="color:var(--errore)">${esc(x.motivo)}</div>` : ""}</td><td>${icona[x.esito] || esc(x.esito)}</td>
+    <td class="num">${x.file != null ? num(x.file) : ""}</td><td class="num">${x.byte != null ? byte(x.byte) : ""}</td><td class="num">${x.secondi ? durata(x.secondi) : ""}</td></tr>`;
+  h += `</tbody></table></div><h2>Documenti</h2><p class="piccolo" style="margin-top:0">Il manifest contiene l'hash di ogni file estratto; l'elenco degli archivi cancellati sta accanto.</p>
+    <p><a href="/scarica/manifest/${encodeURIComponent(r.manifest)}">Scarica il manifest</a> · <a href="/scarica/eliminati/${encodeURIComponent(r.manifest.replace(/\.b2$/, ".eliminati"))}">Archivi cancellati</a> · <a href="/scarica/log/${encodeURIComponent(r.cartella)}">Scarica il log completo</a></p>
+    <p style="margin-top:24px"><button class="primario" id="btn-nuova">Torna all'inizio</button></p>`;
+  $("fine-corpo").innerHTML = h;
+  $("btn-nuova").onclick = async () => { await api("/api/ricomincia", {}); S.analisi = S.risultato = S.arch = null; };
+}
+
 // ---------- ciclo ----------
 async function giro() {
   let st;
@@ -597,7 +698,17 @@ async function giro() {
   $("blocco-log").classList.toggle("nascosto", s.fase === "pronto" && !S.ultimo);
   $("fondo").classList.toggle("nascosto", s.fase !== "riepilogo");
   if (s.fase === "pronto") { vista("v-pronto"); disegnaBenvenuto(st); S.annullato = false; }
-  else if (s.fase === "analisi" || s.fase === "copia") { vista("v-lavoro"); disegnaLavoro(st); }
+  else if (["analisi", "copia", "esp_analisi", "espansione"].includes(s.fase)) { vista("v-lavoro"); disegnaLavoro(st); }
+  else if (s.fase === "esp_riepilogo") {
+    vista("v-archivi");
+    if (cambio || !S.arch) {
+      S.arch = await api("/api/archivi");
+      S.sceltiArch = {};
+      for (const e of S.arch.elementi) if (e.selezionata) S.sceltiArch[e.rel] = true;
+      disegnaArchivi();
+    }
+  }
+  else if (s.fase === "esp_fine") { vista("v-fine"); if (cambio) await disegnaFineEsp(); S.annullato = false; }
   else if (s.fase === "riepilogo") {
     vista("v-riepilogo");
     if (cambio || !S.analisi) {

@@ -56,6 +56,20 @@ Gli aggiornamenti arrivano dal normale pulsante di aggiornamento della scheda Do
 | `/server` | `/mnt/user` | lettura e scrittura |
 | `/data` | `/mnt/user/appdata/gigio-ingest/dati` | indici, giornale, manifest, log |
 
+## Archivi già sul server
+
+Dalla pagina iniziale, **"Cerca archivi da espandere"** in una cartella del server (es. `documenti/1_wip`):
+- trova gli archivi a livello di sessione (`.zip`, `.tzst`, `.tar.zst`) nella cartella e nelle sue cartelle-anno, non dentro le sessioni, dove possono esserci consegne ai clienti;
+- per uno `.zip` legge solo l'indice; mostra l'elenco con le spunte e niente si tocca finché non si conferma.
+
+Per ogni archivio spuntato:
+1. estrae in una cartella temporanea nascosta accanto (`.gigio-espansione-…`), senza la roba di macOS e con i nomi in NFC;
+2. controlla ogni file: CRC-32 dello zip o checksum zstd, poi l'hash del file riletto;
+3. scrive tutto sui dischi e dà alla cartella il nome dell'archivio (anche se dentro la cartella ha un altro nome);
+4. aggiunge gli hash al manifest e solo allora cancella l'archivio, annotandolo in `manifest/…eliminati`.
+
+Se la cartella c'è già, la confronta file per file con l'archivio e cancella solo l'archivio quando dentro c'è tutto, identico. Un errore, un Interrompi o un blackout lasciano l'archivio al suo posto; le cartelle temporanee rimaste si tolgono all'espansione successiva.
+
 ## Prove
 - `test/crea_dati_finti.py`: un finto SSD e un finto server con tutti i casi. Tra gli altri:
   - nuove, identiche, aggiornate, conflitto, sul server ancora `.zip`;
@@ -64,6 +78,7 @@ Gli aggiornamenti arrivano dal normale pulsante di aggiornamento della scheda Do
   - file di macOS.
 - `test/prova_interruzioni.sh`: blackout simulati (`kill -9`) a metà di una cartella e di un archivio, poi SSD scollegato durante la copia; ripresa e controllo finale con `diff -r` e `b2sum -c`. Gira su macOS con `gtar`, `zstd` e `gb2sum` di Homebrew.
 - `test/prova_ripristino.py`: blackout in ognuno dei momenti in cui un file viene sostituito. Gira anche nelle prove automatiche di GitHub.
+- `test/prova_archivi.py`: espansione degli archivi già sul server (zip normali, con file sciolti, con un'altra cartella dentro, `.tzst`, zip rovinato, cartella già presente identica o diversa, consegne dentro le sessioni, Interrompi a metà).
 - `test/prova_nuovi.py`: archivi nuovi letti una volta sola, archivio nuovo rovinato o con più cartelle, lavoro in parallelo, cache degli hash, sostituzione completa di una sessione già sul server, scritture a gruppi con Interrompi a metà di una cartella e di un archivio. Crea i dati da sola, gira anche nelle prove automatiche.
 
 In locale, senza Docker:
