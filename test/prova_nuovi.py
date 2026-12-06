@@ -322,7 +322,7 @@ try:
     # sessione nuova con nomi sporchi, cartella e archivio
     scrivi(os.path.join(SSD, "2025", "250404_Nuova. ", "x.jpg."), R(60_000))
     scrivi(os.path.join(SSD, "2025", "250404_Nuova. ", "Sotto.", "y.jpg"), R(60_000))
-    archivio(os.path.join(SSD, "2025", "250405_Arch .tzst"), [("250405_Arch ", None), ("250405_Arch /Capture", None),
+    archivio(os.path.join(SSD, "2025", "250405_Arch .tzst"), [("250405_Arch ", None), ("./250405_Arch ", None), ("250405_Arch /Capture", None),
                                                                ("250405_Arch /Capture/b.RAF ", R(80_000))])
     # due nomi che puliti diventano uguali: sull'SSD e sul server
     scrivi(os.path.join(SSD, "2025", "250406_Doppio", "a.jpg"), R(1000))

@@ -313,12 +313,13 @@ def parti_sicure(nome):
 def controlla_pulizia(origine, rel, nome):
     """Per i membri di un archivio: due nomi diversi che puliti diventano uguali sono un errore (sul
     server ne resterebbe uno solo). Ritorna vero se il nome cambia per uno spazio o un punto finale."""
-    grezzo = nome.replace("\\", "/").strip("/")
+    parti = [p for p in nome.replace("\\", "/").split("/") if p not in ("", ".")]  # «./x/» e «x» sono lo stesso
+    grezzo = "/".join(parti)
     prima = origine.setdefault(rel, grezzo)
     if prima != grezzo and nfc(prima) != nfc(grezzo):
         raise ErroreIngest(f"nell'archivio «{prima}» e «{grezzo}» diventano lo stesso nome togliendo spazi e punti finali: "
                            "rinominane uno e ricrea l'archivio")
-    return any(solo_pulizia(p) for p in grezzo.split("/") if p not in ("", "."))
+    return any(solo_pulizia(p) for p in parti)
 
 
 def indice_pulito(c):
